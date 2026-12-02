@@ -91,7 +91,7 @@ Paste this into Claude Code, Codex or another coding agent, opened in your Forge
 
 ```text
 Install gh-forgejo-shim for me. Follow the steps at
-https://raw.githubusercontent.com/dirtydishes/gh-forgejo-shim/v0.6.0/docs/agent-install.md
+https://raw.githubusercontent.com/dirtydishes/gh-forgejo-shim/v0.7.0/docs/agent-install.md
 and never ask me to paste a token into the chat.
 ```
 

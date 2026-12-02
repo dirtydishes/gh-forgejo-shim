@@ -1,3 +1,37 @@
+# gh-forgejo-shim v0.7.0
+
+Upgrade both the wrapper and the gateway. The gateway image is `ghcr.io/dirtydishes/fga-server:0.7.0`.
+
+- **T3 Code's pull request panel, `pull_request_read` and PR watch work in server mode.** T3 Code
+  sends GitHub GraphQL to `https://<forge>/api/graphql` itself, not through `gh`, so only the
+  gateway can answer it. The gateway now serves every field those reads ask for, from Forgejo's own
+  data or as an empty value where Forgejo has none (no stacked pull requests, no merge queue), and a
+  watched pull request wakes its thread when Forgejo's checks finish. Client-only mode can't help T3
+  Code. Review threads, reactions and some issue reads are still unserved (#379); see
+  [apps.md](apps.md#t3-code) (#382).
+
+- **Larger GraphQL documents are accepted.** One document may select 2,000 fields and cost 20,000
+  steps, up from 500 and 5,000, so T3 Code's batches of 25 pull requests or 50 branch lookups fit.
+  The 16 MB response budget is unchanged, and the reads that could make Forgejo do much work for a
+  short document are capped: a branch comparison counts at most four commit ranges per request, and
+  a commit's parents read nothing further (#382).
+
+- **`actions/runs?status=action_required` lists the runs Forgejo holds for approval**, a fork pull
+  request's runs that wait for a maintainer, instead of refusing the status. Pull request runs name
+  their pull request in `pull_requests` (#382).
+
+- **`gh label list` and label edits work.** `gh pr edit --add-label/--remove-label`,
+  `gh issue edit --add-label/--remove-label` and `gh label list` run through the gateway, with the
+  repository's and its organization's labels (#366).
+
+- **Forge remotes stay routed when SSH maps the host elsewhere.** When `~/.ssh/config` gives the
+  forge's name another `HostName`, the wrapper still routes the checkout to the forge, and a
+  host-less `gh api` no longer goes to github.com. `gfj doctor` warns about the setup (#346).
+
+- **url 2.5.9** fixes a stack overflow in URL parsing (RUSTSEC-2026-0592) (#386).
+
+The v0.6.0 notes follow.
+
 # gh-forgejo-shim v0.6.0
 
 Upgrade the wrapper. The gateway has no changes; its image is published as 0.6.0 to keep the
