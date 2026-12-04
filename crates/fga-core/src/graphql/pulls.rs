@@ -80,6 +80,22 @@ impl PullRequest {
             ctx.data_unchecked::<Url>(),
         ))
     }
+    async fn rewritten_body(&self, ctx: &Context<'_>) -> String {
+        match (
+            ctx.data_opt::<crate::media::MediaStore>(),
+            ctx.data_opt::<Url>(),
+        ) {
+            (Some(media), Some(public)) => {
+                let session = ctx.data_unchecked::<Session>();
+                session
+                    .memoize_media_body(&self.source.body, || {
+                        media.rewrite_markdown(&self.source.body, session, public)
+                    })
+                    .await
+            }
+            _ => self.source.body.clone(),
+        }
+    }
 }
 #[Object]
 impl PullRequest {
@@ -103,33 +119,14 @@ impl PullRequest {
         map::title(&self.source, ctx.data_unchecked::<map::WipPrefixes>())
     }
     async fn body(&self, ctx: &Context<'_>) -> String {
-        match (
-            ctx.data_opt::<crate::media::MediaStore>(),
-            ctx.data_opt::<Url>(),
-        ) {
-            (Some(media), Some(public)) => {
-                media
-                    .rewrite_markdown(&self.source.body, ctx.data_unchecked::<Session>(), public)
-                    .await
-            }
-            _ => self.source.body.clone(),
-        }
+        self.rewritten_body(ctx).await
     }
     #[graphql(name = "bodyHTML")]
     async fn body_html(&self, ctx: &Context<'_>) -> Html {
         let session = ctx.data_unchecked::<Session>();
         let public = ctx.data_opt::<Url>();
-        let rewritten;
-        let body = match (ctx.data_opt::<crate::media::MediaStore>(), public) {
-            (Some(media), Some(public)) => {
-                rewritten = media
-                    .rewrite_markdown(&self.source.body, session, public)
-                    .await;
-                rewritten.as_str()
-            }
-            _ => self.source.body.as_str(),
-        };
-        Html(session.body_html(body, public))
+        let body = self.rewritten_body(ctx).await;
+        Html(session.body_html(&body, public))
     }
     async fn url(&self) -> Uri {
         Uri(map::pull_web_url(&self.source.html_url))
