@@ -29,6 +29,15 @@ type AddLabelsToLabelablePayload {
   clientMutationId: String
 }
 
+type AssignedEvent implements Node {
+  id: ID!
+  createdAt: DateTime!
+  actor: Actor
+  assignee: Assignee
+}
+
+union Assignee = User | Bot | Mannequin | Organization
+
 type AutoMergeRequest {
   authorEmail: String
   commitBody: String
@@ -128,6 +137,12 @@ type ClosePullRequestPayload {
   pullRequest: PullRequest
 }
 
+type ClosedEvent implements Node {
+  id: ID!
+  createdAt: DateTime!
+  actor: Actor
+}
+
 enum CommentAuthorAssociation {
   COLLABORATOR
   CONTRIBUTOR
@@ -201,6 +216,15 @@ type CreatePullRequestPayload {
   pullRequest: PullRequest
 }
 
+type CrossReferencedEvent implements Node {
+  id: ID!
+  createdAt: DateTime!
+  actor: Actor
+  source: ReferencedSubject!
+  willCloseTarget: Boolean!
+  isCrossRepository: Boolean!
+}
+
 scalar DateTime
 
 enum DiffSide {
@@ -261,7 +285,7 @@ scalar GitSSHRemote
 
 scalar HTML
 
-type Issue implements Node {
+type Issue implements Node & Reactable {
   id: ID!
   number: Int!
   title: String!
@@ -279,6 +303,10 @@ type Issue implements Node {
   labels( after: String before: String first: Int last: Int orderBy: LabelOrder = {field: CREATED_AT, direction: ASC} ): LabelConnection
   assignees( after: String before: String first: Int last: Int ): UserConnection!
   reactionGroups: [ReactionGroup!]
+  viewerCanUpdate: Boolean!
+  viewerCanClose: Boolean!
+  viewerCanReopen: Boolean!
+  timelineItems( after: String before: String first: Int itemTypes: [IssueTimelineItemsItemType!] last: Int since: DateTime skip: Int ): IssueTimelineItemsConnection!
   comments( after: String before: String first: Int last: Int orderBy: IssueCommentOrder ): IssueCommentConnection!
   projectItems( after: String before: String first: Int includeArchived: Boolean = true last: Int ): ProjectV2ItemConnection!
   isPinned: Boolean
@@ -293,7 +321,7 @@ type Issue implements Node {
   subIssuesSummary: SubIssuesSummary!
 }
 
-type IssueComment implements Node {
+type IssueComment implements Node & Reactable {
   id: ID!
   author: Actor
   authorAssociation: CommentAuthorAssociation!
@@ -368,6 +396,54 @@ enum IssueStateReason {
   REOPENED
 }
 
+union IssueTimelineItems = ClosedEvent | ReopenedEvent | LabeledEvent | UnlabeledEvent | AssignedEvent | UnassignedEvent | RenamedTitleEvent | CrossReferencedEvent
+
+type IssueTimelineItemsConnection {
+  nodes: [IssueTimelineItems]
+  totalCount: Int!
+  filteredCount: Int!
+  pageCount: Int!
+  pageInfo: PageInfo!
+}
+
+enum IssueTimelineItemsItemType {
+  ADDED_TO_PROJECT_EVENT
+  ASSIGNED_EVENT
+  CLOSED_EVENT
+  COMMENT_DELETED_EVENT
+  CONNECTED_EVENT
+  CONVERTED_NOTE_TO_ISSUE_EVENT
+  CONVERTED_TO_DISCUSSION_EVENT
+  CROSS_REFERENCED_EVENT
+  DEMILESTONED_EVENT
+  DISCONNECTED_EVENT
+  ISSUE_COMMENT
+  LABELED_EVENT
+  LOCKED_EVENT
+  MARKED_AS_DUPLICATE_EVENT
+  MENTIONED_EVENT
+  MILESTONED_EVENT
+  MOVED_COLUMNS_IN_PROJECT_EVENT
+  PARENT_ISSUE_ADDED_EVENT
+  PARENT_ISSUE_REMOVED_EVENT
+  PINNED_EVENT
+  REFERENCED_EVENT
+  REMOVED_FROM_PROJECT_EVENT
+  RENAMED_TITLE_EVENT
+  REOPENED_EVENT
+  SUBSCRIBED_EVENT
+  SUB_ISSUE_ADDED_EVENT
+  SUB_ISSUE_REMOVED_EVENT
+  TRANSFERRED_EVENT
+  UNASSIGNED_EVENT
+  UNLABELED_EVENT
+  UNLOCKED_EVENT
+  UNMARKED_AS_DUPLICATE_EVENT
+  UNPINNED_EVENT
+  UNSUBSCRIBED_EVENT
+  USER_BLOCKED_EVENT
+}
+
 type IssueType implements Node {
   id: ID!
   name: String!
@@ -407,6 +483,17 @@ input LabelOrder {
 enum LabelOrderField {
   CREATED_AT
   NAME
+}
+
+type LabeledEvent implements Node {
+  id: ID!
+  createdAt: DateTime!
+  actor: Actor
+  label: Label!
+}
+
+type Mannequin implements Actor & Node {
+  login: String!
 }
 
 input MarkPullRequestReadyForReviewInput {
@@ -546,7 +633,7 @@ type ProjectV2ItemFieldSingleSelectValue implements Node {
 
 union ProjectV2ItemFieldValue = ProjectV2ItemFieldSingleSelectValue
 
-type PullRequest implements Node {
+type PullRequest implements Node & Reactable {
   id: ID!
   databaseId: Int
   fullDatabaseId: BigInt
@@ -654,7 +741,7 @@ enum PullRequestMergeMethod {
   SQUASH
 }
 
-type PullRequestReview implements Node {
+type PullRequestReview implements Node & Reactable {
   id: ID!
   author: Actor
   authorAssociation: CommentAuthorAssociation!
@@ -671,7 +758,7 @@ type PullRequestReview implements Node {
   reactionGroups: [ReactionGroup!]
 }
 
-type PullRequestReviewComment implements Node {
+type PullRequestReviewComment implements Node & Reactable {
   id: ID!
   author: Actor
   body: String!
@@ -862,6 +949,10 @@ type Query implements Node {
   search( after: String before: String first: Int last: Int query: String! type: SearchType! ): SearchResultItemConnection!
 }
 
+interface Reactable {
+  reactionGroups: [ReactionGroup!]
+}
+
 type ReactingUserConnection {
   totalCount: Int!
 }
@@ -880,6 +971,16 @@ enum ReactionContent {
 type ReactionGroup {
   content: ReactionContent!
   users( after: String before: String first: Int last: Int ): ReactingUserConnection!
+  viewerHasReacted: Boolean!
+  reactors( after: String before: String first: Int last: Int ): ReactorConnection!
+}
+
+union Reactor = User | Bot | Organization | Mannequin
+
+type ReactorConnection {
+  nodes: [Reactor]
+  totalCount: Int!
+  pageInfo: PageInfo!
 }
 
 type Ref implements Node {
@@ -888,6 +989,8 @@ type Ref implements Node {
   id: ID!
   compare( headRef: String! ): Comparison
 }
+
+union ReferencedSubject = Issue | PullRequest
 
 input RemoveLabelsFromLabelableInput {
   labelableId: ID!
@@ -905,6 +1008,14 @@ type RemovedFromMergeQueueEvent implements Node {
   reason: String
 }
 
+type RenamedTitleEvent implements Node {
+  id: ID!
+  createdAt: DateTime!
+  actor: Actor
+  currentTitle: String!
+  previousTitle: String!
+}
+
 input ReopenPullRequestInput {
   pullRequestId: ID!
   clientMutationId: String
@@ -913,6 +1024,12 @@ input ReopenPullRequestInput {
 type ReopenPullRequestPayload {
   clientMutationId: String
   pullRequest: PullRequest
+}
+
+type ReopenedEvent implements Node {
+  id: ID!
+  createdAt: DateTime!
+  actor: Actor
 }
 
 type Repository implements Node {
@@ -1048,6 +1165,20 @@ type Team implements Node {
 }
 
 scalar URI
+
+type UnassignedEvent implements Node {
+  id: ID!
+  createdAt: DateTime!
+  actor: Actor
+  assignee: Assignee
+}
+
+type UnlabeledEvent implements Node {
+  id: ID!
+  createdAt: DateTime!
+  actor: Actor
+  label: Label!
+}
 
 input UpdatePullRequestInput {
   pullRequestId: ID!

@@ -247,9 +247,9 @@ async fn every_captured_document_is_within_the_limits() {
 }
 
 /// T3 Code's documents that name fields or mutations the gateway doesn't serve yet: review
-/// threads and their comments, reactions, issue detail and statuses, commit stats, branch
-/// updates and deletes, and the merge message. T3 Code reads each in its own request, and none
-/// is in `T3_PULL_REQUEST_READS`.
+/// threads and their comments, reacting, issue statuses, edits, templates and pickers, commit
+/// stats, branch updates and deletes, and the merge message. T3 Code reads each in its own
+/// request, and none is in `T3_PULL_REQUEST_READS`.
 const T3_UNSERVED: &[&str] = &[
     "mutation-AddReaction.graphql",
     "mutation-AddReviewThreadReply.graphql",
@@ -265,10 +265,7 @@ const T3_UNSERVED: &[&str] = &[
     "mutation-UpdateReviewComment.graphql",
     "query-ActorAvatars.graphql",
     "query-IssueCandidates.graphql",
-    "query-IssueCollections.graphql",
     "query-IssueCommentScope.graphql",
-    "query-IssueComments.graphql",
-    "query-IssueDetail.graphql",
     "query-IssueSearchWithStatus.graphql",
     "query-IssueStatuses.graphql",
     "query-IssueTemplates.graphql",

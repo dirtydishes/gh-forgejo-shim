@@ -460,7 +460,7 @@ impl PullRequest {
         let _ = (since, skip);
         timeline_items(item_types, first, last, after, before)
     }
-    async fn reaction_groups(&self) -> Option<Vec<ReactionGroup>> {
+    pub(super) async fn reaction_groups(&self) -> Option<Vec<ReactionGroup>> {
         no_reactions()
     }
     async fn milestone(&self) -> Option<Milestone> {

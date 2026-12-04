@@ -6,6 +6,7 @@ mod connections;
 mod cost;
 mod failures;
 mod git;
+mod issue_timeline;
 mod issues;
 mod merge;
 mod mutation_inputs;
@@ -20,6 +21,7 @@ use checks::*;
 use connections::*;
 pub use failures::FAILED_FIELD;
 use git::*;
+use issue_timeline::*;
 use issues::*;
 use mutation_inputs::*;
 pub use mutations::Mutation;
@@ -59,6 +61,8 @@ pub fn schema() -> GithubSchema {
 
 fn builder() -> async_graphql::SchemaBuilder<Query, Mutation, EmptySubscription> {
     Schema::build(Query, Mutation, EmptySubscription)
+        // No field returns one; clients spread fragments on it.
+        .register_output_type::<Reactable>()
         .data(crate::map::WipPrefixes::default())
         .limit_complexity(MAX_COMPLEXITY)
         .limit_depth(MAX_DEPTH)
