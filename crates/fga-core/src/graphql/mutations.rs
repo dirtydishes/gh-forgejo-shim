@@ -332,12 +332,22 @@ impl Mutation {
                 }
             })
             .transpose()?;
+        let body = match (
+            input.body,
+            ctx.data_opt::<crate::media::MediaStore>(),
+            ctx.data_opt::<url::Url>(),
+        ) {
+            (Some(body), Some(media), Some(public)) => {
+                Some(media.restore_markdown(&body, session, public))
+            }
+            (body, _, _) => body,
+        };
         let pull = edit(
             ctx,
             &input.pull_request_id,
             forgejo::EditPull {
                 title,
-                body: input.body,
+                body,
                 base: input.base_ref_name,
                 state: input.state.map(|s| match s {
                     PullRequestUpdateState::Open => "open",

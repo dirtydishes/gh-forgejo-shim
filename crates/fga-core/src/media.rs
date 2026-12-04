@@ -1,0 +1,1361 @@
+//! Short-lived capability URLs for Forgejo-hosted images in pull request descriptions.
+//!
+//! Desktop clients such as T3 Code fetch a pull request over GraphQL with the user's token, then
+//! load `<img src="...">` from their own webview with no Forgejo login or cookies. In a private
+//! repository (or on an instance with `REQUIRE_SIGNIN_VIEW`), Forgejo answers `404` or redirects
+//! to login, and T3 Code strips `data:` URIs in its Markdown sanitizer.
+//!
+//! In server mode, the gateway fetches each referenced Forgejo raster image using the caller's
+//! incoming [`Session`] (so Forgejo enforces repository access and credentials never outlive the
+//! request), verifies raster image magic bytes so non-image private files are never exposed, caches
+//! the bytes in a bounded TTL store partitioned by token digest, and rewrites the image URL to an
+//! unguessable capability URL under `/api/v3/_fga/media/<token>`. When a PR description is edited
+//! back through the gateway, those URLs are restored to their original Forgejo URLs.
+
+use crate::forgejo::{Session, climbs, is_ref_name};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use comrak::nodes::{AstNode, NodeValue};
+use comrak::{Arena, Options, parse_document};
+use futures_util::stream::{self, StreamExt};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use url::Url;
+
+/// Path prefix served by `fga-server` for cached PR media. Lives under `/api/v3/` so existing
+/// server-mode reverse proxy configs route it to the gateway without changes.
+pub const MEDIA_PATH_PREFIX: &str = "/api/v3/_fga/media/";
+
+/// Largest single image the media store will fetch and cache (4 MiB).
+pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Total cached image bytes across the gateway (64 MiB).
+const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Most cached image entries held at once.
+const MAX_CACHE_ENTRIES: usize = 256;
+
+/// Non-sliding lifetime of a cached image capability URL (10 minutes).
+pub const MEDIA_TTL: Duration = Duration::from_secs(600);
+
+/// Lifetime of the reverse map used to restore original Forgejo URLs when a PR body is edited.
+const REVERSE_TTL: Duration = Duration::from_secs(24 * 3600);
+
+/// Most reverse-map entries held at once.
+const MAX_REVERSE_ENTRIES: usize = 4096;
+
+/// Most distinct images rewritten in a single Markdown body.
+const MAX_IMAGES_PER_BODY: usize = 16;
+
+/// Largest Markdown body parsed for image rewriting (256 KiB; GitHub caps bodies at 64 KiB).
+const MAX_REWRITE_BODY_BYTES: usize = 256 * 1024;
+
+/// Concurrent upstream image fetches per body.
+const MEDIA_FETCH_CONCURRENCY: usize = 4;
+
+/// Per-image upstream fetch timeout (bounded further by the request's remaining deadline).
+const MEDIA_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Length of a 32-byte random token encoded with base64url without padding.
+const TOKEN_ENCODED_LEN: usize = 43;
+
+/// Cached image bytes and their sniffed MIME type.
+#[derive(Debug)]
+pub struct CachedMedia {
+    pub content_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+/// A live cache hit returned to the HTTP handler.
+#[derive(Debug)]
+pub struct MediaReply {
+    pub media: Arc<CachedMedia>,
+    pub remaining_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MediaKind {
+    Raw,
+    Media,
+}
+
+impl MediaKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            MediaKind::Raw => "raw",
+            MediaKind::Media => "media",
+        }
+    }
+}
+
+/// Canonical upstream Forgejo target parsed from an image URL. Upstream requests are constructed
+/// purely from these validated components, never from raw URL strings.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MediaTarget {
+    owner: String,
+    repo: String,
+    kind: MediaKind,
+    rev: Option<String>,
+    path: Vec<String>,
+}
+
+struct CacheEntry {
+    media: Arc<CachedMedia>,
+    user_key: ([u8; 32], MediaTarget),
+    inserted_at: Instant,
+    expires_at: Instant,
+}
+
+struct UserTargetEntry {
+    capability_token: String,
+    cap_token_hash: [u8; 32],
+    expires_at: Instant,
+}
+
+struct ReverseEntry {
+    original_url: String,
+    inserted_at: Instant,
+    expires_at: Instant,
+}
+
+struct StoreInner {
+    by_token_hash: HashMap<[u8; 32], CacheEntry>,
+    by_user_target: HashMap<([u8; 32], MediaTarget), UserTargetEntry>,
+    reverse: HashMap<([u8; 32], [u8; 32]), ReverseEntry>,
+    total_bytes: usize,
+}
+
+impl StoreInner {
+    fn new() -> Self {
+        Self {
+            by_token_hash: HashMap::new(),
+            by_user_target: HashMap::new(),
+            reverse: HashMap::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn purge_expired(&mut self, now: Instant) {
+        let mut expired = Vec::new();
+        for (&cap_hash, entry) in &self.by_token_hash {
+            if now >= entry.expires_at {
+                expired.push(cap_hash);
+            }
+        }
+        for cap_hash in expired {
+            self.remove_entry(&cap_hash);
+        }
+        self.by_user_target
+            .retain(|_, entry| now < entry.expires_at);
+        self.reverse.retain(|_, entry| now < entry.expires_at);
+    }
+
+    fn remove_entry(&mut self, cap_hash: &[u8; 32]) {
+        if let Some(removed) = self.by_token_hash.remove(cap_hash) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.media.bytes.len());
+            if self
+                .by_user_target
+                .get(&removed.user_key)
+                .is_some_and(|e| e.cap_token_hash == *cap_hash)
+            {
+                self.by_user_target.remove(&removed.user_key);
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let Some(&oldest_key) = self
+            .by_token_hash
+            .iter()
+            .min_by_key(|(_, entry)| entry.inserted_at)
+            .map(|(k, _)| k)
+        else {
+            return false;
+        };
+        self.remove_entry(&oldest_key);
+        true
+    }
+
+    fn insert_reverse(
+        &mut self,
+        user_hash: [u8; 32],
+        cap_hash: [u8; 32],
+        original_url: String,
+        now: Instant,
+        reverse_ttl: Duration,
+    ) {
+        let key = (user_hash, cap_hash);
+        if self.reverse.len() >= MAX_REVERSE_ENTRIES
+            && !self.reverse.contains_key(&key)
+            && let Some(&oldest) = self
+                .reverse
+                .iter()
+                .min_by_key(|(_, entry)| entry.inserted_at)
+                .map(|(k, _)| k)
+        {
+            self.reverse.remove(&oldest);
+        }
+        self.reverse.insert(
+            key,
+            ReverseEntry {
+                original_url,
+                inserted_at: now,
+                expires_at: now + reverse_ttl,
+            },
+        );
+    }
+}
+
+/// Bounded, per-token-hash-isolated in-memory store for proxied Forgejo raster images.
+#[derive(Clone)]
+pub struct MediaStore {
+    inner: Arc<Mutex<StoreInner>>,
+    ttl: Duration,
+    reverse_ttl: Duration,
+    max_image_bytes: usize,
+    max_cache_bytes: usize,
+    max_cache_entries: usize,
+}
+
+impl Default for MediaStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MediaStore {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(StoreInner::new())),
+            ttl: MEDIA_TTL,
+            reverse_ttl: REVERSE_TTL,
+            max_image_bytes: MAX_IMAGE_BYTES,
+            max_cache_bytes: MAX_CACHE_BYTES,
+            max_cache_entries: MAX_CACHE_ENTRIES,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limits(
+        ttl: Duration,
+        reverse_ttl: Duration,
+        max_image_bytes: usize,
+        max_cache_bytes: usize,
+        max_cache_entries: usize,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(StoreInner::new())),
+            ttl,
+            reverse_ttl,
+            max_image_bytes,
+            max_cache_bytes,
+            max_cache_entries,
+        }
+    }
+
+    /// Look up cached raster image bytes for a presented capability token.
+    pub fn lookup(&self, token: &str) -> Option<MediaReply> {
+        self.lookup_at(token, Instant::now())
+    }
+
+    fn lookup_at(&self, token: &str, now: Instant) -> Option<MediaReply> {
+        if !is_valid_token(token) {
+            return None;
+        }
+        let cap_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let mut inner = self.inner.lock().expect("media store lock");
+        let entry = inner.by_token_hash.get(&cap_hash)?;
+        if now >= entry.expires_at {
+            inner.purge_expired(now);
+            return None;
+        }
+        let remaining_secs = entry
+            .expires_at
+            .saturating_duration_since(now)
+            .as_secs()
+            .max(1);
+        Some(MediaReply {
+            media: Arc::clone(&entry.media),
+            remaining_secs,
+        })
+    }
+
+    fn get_for_user(
+        &self,
+        user_hash: [u8; 32],
+        target: &MediaTarget,
+        now: Instant,
+    ) -> Option<String> {
+        let mut inner = self.inner.lock().expect("media store lock");
+        inner.purge_expired(now);
+        let key = (user_hash, target.clone());
+        let existing = inner.by_user_target.get(&key)?;
+        if now < existing.expires_at && inner.by_token_hash.contains_key(&existing.cap_token_hash) {
+            Some(existing.capability_token.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert_for_user(
+        &self,
+        user_hash: [u8; 32],
+        target: MediaTarget,
+        content_type: &'static str,
+        bytes: Vec<u8>,
+        original_url: String,
+        now: Instant,
+    ) -> Option<String> {
+        let size = bytes.len();
+        if size > self.max_image_bytes || size > self.max_cache_bytes {
+            return None;
+        }
+        let mut inner = self.inner.lock().expect("media store lock");
+        inner.purge_expired(now);
+        let user_key = (user_hash, target);
+        // If a concurrent poll for the same user populated this target while we were fetching,
+        // keep its token so the URL stays stable.
+        if let Some(existing) = inner.by_user_target.get(&user_key)
+            && now < existing.expires_at
+            && inner.by_token_hash.contains_key(&existing.cap_token_hash)
+        {
+            return Some(existing.capability_token.clone());
+        }
+
+        let token = generate_token()?;
+        let cap_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+
+        while inner.by_token_hash.len() >= self.max_cache_entries
+            || inner.total_bytes + size > self.max_cache_bytes
+        {
+            if !inner.evict_oldest() {
+                break;
+            }
+        }
+        if inner.total_bytes + size > self.max_cache_bytes {
+            return None;
+        }
+
+        let expires_at = now + self.ttl;
+        inner.total_bytes += size;
+        inner.by_token_hash.insert(
+            cap_hash,
+            CacheEntry {
+                media: Arc::new(CachedMedia {
+                    content_type,
+                    bytes,
+                }),
+                user_key: user_key.clone(),
+                inserted_at: now,
+                expires_at,
+            },
+        );
+        inner.by_user_target.insert(
+            user_key,
+            UserTargetEntry {
+                capability_token: token.clone(),
+                cap_token_hash: cap_hash,
+                expires_at,
+            },
+        );
+        inner.insert_reverse(user_hash, cap_hash, original_url, now, self.reverse_ttl);
+        Some(token)
+    }
+
+    /// Rewrites Forgejo-hosted raster image URLs in `body` to short-lived gateway capability URLs
+    /// for the caller's `session`. Unreadable, oversized, non-image or over-cap URLs are left
+    /// untouched so a PR read never fails because of an image.
+    pub async fn rewrite_markdown(
+        &self,
+        body: &str,
+        session: &Session,
+        public_url: &Url,
+    ) -> String {
+        if body.is_empty()
+            || body.len() > MAX_REWRITE_BODY_BYTES
+            || (!body.contains("![") && !contains_ascii_ci(body.as_bytes(), b"<img"))
+        {
+            return body.to_owned();
+        }
+        let spans = extract_image_spans(body, public_url);
+        if spans.is_empty() {
+            return body.to_owned();
+        }
+
+        let user_hash = session.token_hash();
+        let now = Instant::now();
+        let mut resolved: HashMap<MediaTarget, String> = HashMap::new();
+        let mut to_fetch: Vec<(MediaTarget, String)> = Vec::new();
+        let mut seen_targets: HashSet<MediaTarget> = HashSet::new();
+
+        for span in &spans {
+            if !seen_targets.insert(span.target.clone()) {
+                continue;
+            }
+            if seen_targets.len() > MAX_IMAGES_PER_BODY {
+                break;
+            }
+            if let Some(token) = self.get_for_user(user_hash, &span.target, now) {
+                resolved.insert(span.target.clone(), token);
+            } else if session.take_media_fetch() {
+                to_fetch.push((span.target.clone(), span.original_without_fragment.clone()));
+            }
+        }
+
+        if !to_fetch.is_empty() {
+            let max_image_bytes = self.max_image_bytes;
+            let fetched = stream::iter(to_fetch.into_iter().map(
+                |(target, original_url)| async move {
+                    let bytes = fetch_target(session, &target, max_image_bytes).await.ok()?;
+                    let content_type = sniff_image(&bytes)?;
+                    Some((target, original_url, content_type, bytes))
+                },
+            ))
+            .buffer_unordered(MEDIA_FETCH_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+
+            let inserted_at = Instant::now();
+            for item in fetched.into_iter().flatten() {
+                let (target, original_url, content_type, bytes) = item;
+                if let Some(token) = self.insert_for_user(
+                    user_hash,
+                    target.clone(),
+                    content_type,
+                    bytes,
+                    original_url,
+                    inserted_at,
+                ) {
+                    resolved.insert(target, token);
+                }
+            }
+        }
+
+        if resolved.is_empty() {
+            return body.to_owned();
+        }
+
+        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        for span in spans {
+            let Some(token) = resolved.get(&span.target) else {
+                continue;
+            };
+            let replacement = build_media_url(public_url, token, span.fragment.as_deref());
+            edits.push((span.range, replacement));
+        }
+        apply_edits(body, edits)
+    }
+
+    /// Restores any gateway capability media URLs issued to this caller back to their original
+    /// Forgejo URLs so editing a PR description never persists ephemeral media URLs.
+    pub fn restore_markdown(&self, body: &str, session: &Session, public_url: &Url) -> String {
+        self.restore_markdown_at(body, session.token_hash(), public_url, Instant::now())
+    }
+
+    fn restore_markdown_at(
+        &self,
+        body: &str,
+        user_hash: [u8; 32],
+        public_url: &Url,
+        now: Instant,
+    ) -> String {
+        let prefix = media_url_prefix(public_url);
+        if !body.contains(&prefix) {
+            return body.to_owned();
+        }
+        let mut inner = self.inner.lock().expect("media store lock");
+        inner.purge_expired(now);
+        let mut out = String::with_capacity(body.len());
+        let mut cursor = 0;
+        while let Some(rel) = body[cursor..].find(&prefix) {
+            let start = cursor + rel;
+            let token_start = start + prefix.len();
+            let token_end = token_start + TOKEN_ENCODED_LEN;
+            if let Some(token) = body.get(token_start..token_end)
+                && is_valid_token(token)
+                && body
+                    .as_bytes()
+                    .get(token_end)
+                    .is_none_or(|&b| !is_token_byte(b))
+            {
+                let cap_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+                if let Some(entry) = inner.reverse.get(&(user_hash, cap_hash))
+                    && now < entry.expires_at
+                {
+                    out.push_str(&body[cursor..start]);
+                    out.push_str(&entry.original_url);
+                    cursor = token_end;
+                    continue;
+                }
+            }
+            out.push_str(&body[cursor..token_start]);
+            cursor = token_start;
+        }
+        out.push_str(&body[cursor..]);
+        out
+    }
+}
+
+async fn fetch_target(
+    session: &Session,
+    target: &MediaTarget,
+    max_image_bytes: usize,
+) -> Result<Vec<u8>, crate::forgejo::Error> {
+    let mut segments: Vec<&str> = Vec::with_capacity(4 + target.path.len());
+    segments.push("repos");
+    segments.push(&target.owner);
+    segments.push(&target.repo);
+    segments.push(target.kind.as_str());
+    for part in &target.path {
+        segments.push(part.as_str());
+    }
+    let query: Vec<(&str, String)> = target.rev.iter().map(|rev| ("ref", rev.clone())).collect();
+    session
+        .bytes_limited(&segments, &query, max_image_bytes, MEDIA_FETCH_TIMEOUT)
+        .await
+}
+
+fn generate_token() -> Option<String> {
+    let mut raw = [0u8; 32];
+    getrandom::fill(&mut raw).ok()?;
+    Some(URL_SAFE_NO_PAD.encode(raw))
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// Validates a 256-bit base64url-no-pad capability token.
+pub fn is_valid_token(token: &str) -> bool {
+    token.len() == TOKEN_ENCODED_LEN && token.bytes().all(is_token_byte)
+}
+
+fn media_url_prefix(public_url: &Url) -> String {
+    let mut url = public_url.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+    {
+        let mut segments = url.path_segments_mut().expect("validated HTTP URL");
+        segments.pop_if_empty();
+        segments.extend(["api", "v3", "_fga", "media"]);
+    }
+    let mut s = url.to_string();
+    if !s.ends_with('/') {
+        s.push('/');
+    }
+    s
+}
+
+fn build_media_url(public_url: &Url, token: &str, fragment: Option<&str>) -> String {
+    let mut url = public_url.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+    {
+        let mut segments = url.path_segments_mut().expect("validated HTTP URL");
+        segments.pop_if_empty();
+        segments.extend(["api", "v3", "_fga", "media", token]);
+    }
+    if let Some(fragment) = fragment {
+        url.set_fragment(Some(fragment));
+    }
+    url.to_string()
+}
+
+/// Identifies safe raster image formats strictly from magic bytes. Never accepts SVG, HTML, text,
+/// JSON, Git LFS pointers or arbitrary private repository files.
+pub fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let major = &bytes[8..12];
+        if major == b"avif" || major == b"avis" {
+            return Some("image/avif");
+        }
+        let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        if box_size >= 16 && box_size <= bytes.len() {
+            let end = box_size.min(64);
+            let mut offset = 16;
+            while offset + 4 <= end {
+                let brand = &bytes[offset..offset + 4];
+                if brand == b"avif" || brand == b"avis" {
+                    return Some("image/avif");
+                }
+                offset += 4;
+            }
+        }
+    }
+    None
+}
+
+struct ImageSpan {
+    range: Range<usize>,
+    target: MediaTarget,
+    original_without_fragment: String,
+    fragment: Option<String>,
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    haystack
+        .windows(needle_lower.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_lower))
+}
+
+fn apply_edits(body: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut out = String::with_capacity(body.len());
+    let mut cursor = 0;
+    for (range, replacement) in edits {
+        if range.start < cursor || range.end > body.len() || range.start > range.end {
+            continue;
+        }
+        out.push_str(&body[cursor..range.start]);
+        out.push_str(&replacement);
+        cursor = range.end;
+    }
+    out.push_str(&body[cursor..]);
+    out
+}
+
+/// Parses `body` as GFM and collects exact byte spans of Forgejo-hosted image URLs in inline
+/// Markdown images (`![alt](url)`) and raw HTML `<img>` tags, skipping code blocks, inline code,
+/// plain links and alt text.
+fn extract_image_spans(body: &str, public_url: &Url) -> Vec<ImageSpan> {
+    let mut options = Options::default();
+    options.extension.strikethrough = true;
+    options.extension.table = true;
+    options.extension.autolink = true;
+    options.extension.tasklist = true;
+    options.render.r#unsafe = true;
+
+    let arena = Arena::new();
+    let root = parse_document(&arena, body, &options);
+    let lines = line_starts(body);
+    let mut spans = Vec::new();
+    walk_ast(root, body, &lines, public_url, &mut spans);
+    spans
+}
+
+fn line_starts(body: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (idx, byte) in body.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+/// Converts a 1-based `(line, column)` from comrak's `sourcepos` to a 0-based byte offset.
+fn sourcepos_offset(body: &str, lines: &[usize], line: usize, col: usize) -> Option<usize> {
+    if line == 0 || col == 0 {
+        return None;
+    }
+    let line_start = *lines.get(line - 1)?;
+    let line_end = lines.get(line).copied().unwrap_or(body.len());
+    let offset = line_start.checked_add(col - 1)?;
+    (offset <= line_end && body.is_char_boundary(offset)).then_some(offset)
+}
+
+fn node_byte_range(node: &AstNode<'_>, body: &str, lines: &[usize]) -> Option<Range<usize>> {
+    let sp = node.data.borrow().sourcepos;
+    if sp.start.line == 0 || sp.end.line == 0 || sp.end.column == 0 {
+        return None;
+    }
+    let start = sourcepos_offset(body, lines, sp.start.line, sp.start.column)?;
+    // comrak's `end.column` is 1-based inclusive on the last byte of the node; `line_start +
+    // end.column` is the exclusive byte offset. Advance to the next char boundary if `end.column`
+    // landed inside a multi-byte UTF-8 character.
+    let end_line_start = *lines.get(sp.end.line - 1)?;
+    let end_line_end = lines.get(sp.end.line).copied().unwrap_or(body.len());
+    let mut end = end_line_start.checked_add(sp.end.column)?;
+    while end < end_line_end && !body.is_char_boundary(end) {
+        end += 1;
+    }
+    (start < end && end <= end_line_end && body.is_char_boundary(end)).then_some(start..end)
+}
+
+fn walk_ast<'a>(
+    node: &'a AstNode<'a>,
+    body: &str,
+    lines: &[usize],
+    public_url: &Url,
+    spans: &mut Vec<ImageSpan>,
+) {
+    match &node.data.borrow().value {
+        NodeValue::Image(link) => {
+            if let Some(node_range) = node_byte_range(node, body, lines)
+                && let Some(dest_range) = inline_image_dest_range(body, node_range)
+            {
+                let raw_dest = &body[dest_range.clone()];
+                let decoded_url = &link.url;
+                if let Some((target, original_without_fragment, fragment)) =
+                    parse_forge_media_url(decoded_url, raw_dest, public_url)
+                {
+                    spans.push(ImageSpan {
+                        range: dest_range,
+                        target,
+                        original_without_fragment,
+                        fragment,
+                    });
+                }
+            }
+        }
+        NodeValue::HtmlInline(_) | NodeValue::HtmlBlock(_) => {
+            if let Some(node_range) = node_byte_range(node, body, lines) {
+                extract_html_img_spans(body, node_range, public_url, spans);
+            }
+        }
+        _ => {}
+    }
+    for child in node.children() {
+        walk_ast(child, body, lines, public_url, spans);
+    }
+}
+
+/// Finds the exact byte range of the URL destination inside an inline Markdown image
+/// `![alt](dest "title")` or `![alt](<dest> "title")`. Returns `None` for reference-style images.
+fn inline_image_dest_range(body: &str, node_range: Range<usize>) -> Option<Range<usize>> {
+    let slice = &body[node_range.clone()];
+    let bytes = slice.as_bytes();
+    if !bytes.starts_with(b"![") || !bytes.ends_with(b")") {
+        return None;
+    }
+    // Walk from `[` (index 1) to its matching `]`, respecting escapes, code spans and nested `[]`.
+    let mut i = 1;
+    let mut depth = 0usize;
+    let mut close_bracket = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'`' => {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let ticks = i - start;
+                // Find matching closing backtick run of the same length.
+                let mut found = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        let run_start = i;
+                        while i < bytes.len() && bytes[i] == b'`' {
+                            i += 1;
+                        }
+                        if i - run_start == ticks {
+                            found = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !found {
+                    // Unclosed backtick run is literal text in CommonMark; resume right after it.
+                    i = start + ticks;
+                }
+            }
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_bracket = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let close = close_bracket?;
+    if bytes.get(close + 1) != Some(&b'(') {
+        return None;
+    }
+    let mut pos = close + 2;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos >= bytes.len() {
+        return None;
+    }
+    let (dest_start, dest_end) = if bytes[pos] == b'<' {
+        let start = pos + 1;
+        let mut p = start;
+        while p < bytes.len() {
+            match bytes[p] {
+                b'\\' if p + 1 < bytes.len() => p += 2,
+                b'>' => break,
+                b'\n' | b'\r' => return None,
+                _ => p += 1,
+            }
+        }
+        if bytes.get(p) != Some(&b'>') {
+            return None;
+        }
+        (start, p)
+    } else {
+        let start = pos;
+        let mut p = start;
+        let mut parens = 0usize;
+        while p < bytes.len() {
+            match bytes[p] {
+                b'\\' if p + 1 < bytes.len() => p += 2,
+                b'(' => {
+                    parens += 1;
+                    p += 1;
+                }
+                b')' => {
+                    if parens == 0 {
+                        break;
+                    }
+                    parens -= 1;
+                    p += 1;
+                }
+                b if b.is_ascii_whitespace() => break,
+                _ => p += 1,
+            }
+        }
+        (start, p)
+    };
+    if dest_start >= dest_end {
+        return None;
+    }
+    let abs_start = node_range.start + dest_start;
+    let abs_end = node_range.start + dest_end;
+    (body.is_char_boundary(abs_start) && body.is_char_boundary(abs_end))
+        .then_some(abs_start..abs_end)
+}
+
+/// Scans an HTML inline/block slice for `<img ... src="...">` tags and records matching Forgejo
+/// media spans. Skips HTML comments and quoted attribute values cleanly.
+fn extract_html_img_spans(
+    body: &str,
+    node_range: Range<usize>,
+    public_url: &Url,
+    spans: &mut Vec<ImageSpan>,
+) {
+    let slice = &body[node_range.clone()];
+    let bytes = slice.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        // Skip HTML comments `<!-- ... -->`.
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(end) = slice[i + 4..].find("-->") {
+                i = i + 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        // Match `<img` followed by ASCII whitespace, `/` or `>`.
+        if bytes.len().saturating_sub(i) >= 4
+            && bytes[i + 1..i + 4].eq_ignore_ascii_case(b"img")
+            && bytes
+                .get(i + 4)
+                .is_some_and(|&b| b.is_ascii_whitespace() || b == b'/' || b == b'>')
+        {
+            let mut pos = i + 4;
+            while pos < bytes.len() {
+                while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b'/')
+                {
+                    pos += 1;
+                }
+                if pos >= bytes.len() || bytes[pos] == b'>' {
+                    pos = (pos + 1).min(bytes.len());
+                    break;
+                }
+                let name_start = pos;
+                while pos < bytes.len()
+                    && !bytes[pos].is_ascii_whitespace()
+                    && !matches!(bytes[pos], b'=' | b'>' | b'/')
+                {
+                    pos += 1;
+                }
+                let attr_name = &bytes[name_start..pos];
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos < bytes.len() && bytes[pos] == b'=' {
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    if pos >= bytes.len() {
+                        break;
+                    }
+                    let (val_start, val_end, next_pos) = match bytes[pos] {
+                        q @ (b'"' | b'\'') => {
+                            let start = pos + 1;
+                            let mut p = start;
+                            while p < bytes.len() && bytes[p] != q {
+                                p += 1;
+                            }
+                            let next = if p < bytes.len() { p + 1 } else { p };
+                            (start, p, next)
+                        }
+                        _ => {
+                            let start = pos;
+                            let mut p = start;
+                            while p < bytes.len()
+                                && !bytes[p].is_ascii_whitespace()
+                                && bytes[p] != b'>'
+                            {
+                                p += 1;
+                            }
+                            (start, p, p)
+                        }
+                    };
+                    pos = next_pos;
+                    if attr_name.eq_ignore_ascii_case(b"src") && val_start < val_end {
+                        let abs_start = node_range.start + val_start;
+                        let abs_end = node_range.start + val_end;
+                        if body.is_char_boundary(abs_start) && body.is_char_boundary(abs_end) {
+                            let raw_attr = &body[abs_start..abs_end];
+                            let unescaped = unescape_html_attr(raw_attr);
+                            if let Some((target, original_without_fragment, fragment)) =
+                                parse_forge_media_url(&unescaped, raw_attr, public_url)
+                            {
+                                spans.push(ImageSpan {
+                                    range: abs_start..abs_end,
+                                    target,
+                                    original_without_fragment,
+                                    fragment,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            i = pos;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn unescape_html_attr(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_owned();
+    }
+    raw.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+/// Parses an image URL into a canonical [`MediaTarget`] if and only if it targets a raw/media
+/// repository file on `public_url`'s exact origin (or root-relative path under `public_url`) with
+/// no path traversal or malformed escapes. Returns `(target, original_without_fragment, fragment)`.
+fn parse_forge_media_url(
+    candidate: &str,
+    raw_in_body: &str,
+    public_url: &Url,
+) -> Option<(MediaTarget, String, Option<String>)> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed.contains('\\') {
+        return None;
+    }
+    let parsed = if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        public_url.join(trimmed).ok()?
+    } else {
+        let lower = trimmed.get(..8).unwrap_or(trimmed).to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return None;
+        }
+        Url::parse(trimmed).ok()?
+    };
+
+    if parsed.origin() != public_url.origin()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+
+    let base_segments: Vec<&str> = public_url
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    let raw_segments: Vec<&str> = parsed.path_segments()?.collect();
+    if raw_segments.iter().any(|s| s.is_empty()) || !raw_segments.starts_with(&base_segments) {
+        return None;
+    }
+    let rest = &raw_segments[base_segments.len()..];
+
+    let mut decoded = Vec::with_capacity(rest.len());
+    for &seg in rest {
+        if climbs(seg) {
+            return None;
+        }
+        let dec = percent_decode_strict(seg)?;
+        if dec.is_empty() || climbs(&dec) {
+            return None;
+        }
+        decoded.push(dec);
+    }
+
+    let refs: Vec<&str> = decoded.iter().map(String::as_str).collect();
+    let target = match refs.as_slice() {
+        // Forgejo REST API: /api/v1/repos/{owner}/{repo}/(raw|media)/{path...}[?ref=...]
+        [
+            "api",
+            "v1",
+            "repos",
+            owner,
+            repo,
+            kind @ ("raw" | "media"),
+            path @ ..,
+        ] if !path.is_empty() => {
+            let rev = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "ref")
+                .map(|(_, v)| v.into_owned())
+                .filter(|v| !v.is_empty());
+            if let Some(ref r) = rev
+                && !is_ref_name(r)
+            {
+                return None;
+            }
+            MediaTarget {
+                owner: (*owner).to_owned(),
+                repo: (*repo).to_owned(),
+                kind: if *kind == "media" {
+                    MediaKind::Media
+                } else {
+                    MediaKind::Raw
+                },
+                rev,
+                path: path.iter().map(|s| (*s).to_owned()).collect(),
+            }
+        }
+        // Forgejo web: /{owner}/{repo}/(raw|media)/(commit|branch|tag)/{rev}/{path...}
+        [
+            owner,
+            repo,
+            kind @ ("raw" | "media"),
+            "commit" | "branch" | "tag",
+            rev,
+            path @ ..,
+        ] if !path.is_empty() && !owner.eq_ignore_ascii_case("api") && is_ref_name(rev) => {
+            MediaTarget {
+                owner: (*owner).to_owned(),
+                repo: (*repo).to_owned(),
+                kind: if *kind == "media" {
+                    MediaKind::Media
+                } else {
+                    MediaKind::Raw
+                },
+                rev: Some((*rev).to_owned()),
+                path: path.iter().map(|s| (*s).to_owned()).collect(),
+            }
+        }
+        _ => return None,
+    };
+
+    let fragment = parsed.fragment().map(str::to_owned);
+    // Keep the exact author-written URL (minus `#fragment`) for restoring on edit.
+    let original_without_fragment = raw_in_body
+        .split_once('#')
+        .map_or(raw_in_body, |(before, _)| before)
+        .to_owned();
+
+    Some((target, original_without_fragment, fragment))
+}
+
+/// Strict single-pass percent decoder: rejects malformed `%` escapes and invalid UTF-8.
+fn percent_decode_strict(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let high = (bytes.get(i + 1).copied()? as char).to_digit(16)?;
+            let low = (bytes.get(i + 2).copied()? as char).to_digit(16)?;
+            out.push(((high << 4) | low) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    const JPEG_BYTES: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIF";
+    const GIF_BYTES: &[u8] = b"GIF89a\x01\x00\x01\x00";
+    const WEBP_BYTES: &[u8] = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+    const AVIF_BYTES: &[u8] = b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifmif1";
+    const AVIF_COMPAT_BYTES: &[u8] = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00miafavif";
+
+    fn public() -> Url {
+        Url::parse("https://forge.test").unwrap()
+    }
+
+    #[test]
+    fn sniff_accepts_raster_images_and_rejects_active_or_text_files() {
+        assert_eq!(sniff_image(PNG_BYTES), Some("image/png"));
+        assert_eq!(sniff_image(JPEG_BYTES), Some("image/jpeg"));
+        assert_eq!(sniff_image(GIF_BYTES), Some("image/gif"));
+        assert_eq!(sniff_image(WEBP_BYTES), Some("image/webp"));
+        assert_eq!(sniff_image(AVIF_BYTES), Some("image/avif"));
+        assert_eq!(sniff_image(AVIF_COMPAT_BYTES), Some("image/avif"));
+
+        assert_eq!(
+            sniff_image(b"\x00\x00\x00\x1cftypmif1\x00\x00\x00\x00miafavif"),
+            None
+        );
+        assert_eq!(sniff_image(b""), None);
+        assert_eq!(
+            sniff_image(b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"),
+            None
+        );
+        assert_eq!(
+            sniff_image(b"<!doctype html><html><body>login</body></html>"),
+            None
+        );
+        assert_eq!(sniff_image(b"SECRET_KEY=hunter2\n"), None);
+        assert_eq!(
+            sniff_image(b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_forgejo_web_and_api_media_urls_and_rejects_untrusted_ones() {
+        let base = public();
+        let (target, orig, frag) = parse_forge_media_url(
+            "https://forge.test/org/app/raw/commit/0123456789abcdef0123456789abcdef01234567/docs/my%20pic.png#gh-dark-mode-only",
+            "https://forge.test/org/app/raw/commit/0123456789abcdef0123456789abcdef01234567/docs/my%20pic.png#gh-dark-mode-only",
+            &base,
+        )
+        .expect("commit raw URL");
+        assert_eq!(target.owner, "org");
+        assert_eq!(target.repo, "app");
+        assert_eq!(target.kind, MediaKind::Raw);
+        assert_eq!(
+            target.rev.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert_eq!(target.path, vec!["docs", "my pic.png"]);
+        assert_eq!(
+            orig,
+            "https://forge.test/org/app/raw/commit/0123456789abcdef0123456789abcdef01234567/docs/my%20pic.png"
+        );
+        assert_eq!(frag.as_deref(), Some("gh-dark-mode-only"));
+
+        let (api_target, _, _) = parse_forge_media_url(
+            "https://forge.test/api/v1/repos/org/app/media/img/a.png?ref=main",
+            "https://forge.test/api/v1/repos/org/app/media/img/a.png?ref=main",
+            &base,
+        )
+        .expect("api media URL");
+        assert_eq!(api_target.kind, MediaKind::Media);
+        assert_eq!(api_target.rev.as_deref(), Some("main"));
+        assert_eq!(api_target.path, vec!["img", "a.png"]);
+
+        // Subpath public_url
+        let sub = Url::parse("https://forge.test/forgejo").unwrap();
+        let (sub_target, _, _) = parse_forge_media_url(
+            "https://forge.test/forgejo/org/app/raw/tag/v1.0/pic.png",
+            "https://forge.test/forgejo/org/app/raw/tag/v1.0/pic.png",
+            &sub,
+        )
+        .expect("subpath URL");
+        assert_eq!(sub_target.rev.as_deref(), Some("v1.0"));
+        assert_eq!(sub_target.path, vec!["pic.png"]);
+
+        // Root-relative forge URL
+        let (rel_target, _, _) = parse_forge_media_url(
+            "/org/app/raw/branch/main/pic.png",
+            "/org/app/raw/branch/main/pic.png",
+            &base,
+        )
+        .expect("root-relative URL");
+        assert_eq!(rel_target.owner, "org");
+        assert_eq!(rel_target.path, vec!["pic.png"]);
+
+        // Rejected: other host, wrong scheme, wrong port, userinfo, traversal, non-raw page
+        for bad in [
+            "https://evil.test/org/app/raw/commit/abcd/pic.png",
+            "http://forge.test/org/app/raw/commit/abcd/pic.png",
+            "https://forge.test:8443/org/app/raw/commit/abcd/pic.png",
+            "https://user@forge.test/org/app/raw/commit/abcd/pic.png",
+            "https://forge.test/org/app/raw/commit/abcd/%2e%2e/secret.png",
+            "https://forge.test/org/app/raw/commit/../secret.png",
+            "https://forge.test/org/app/src/commit/abcd/pic.png",
+            "https://forge.test/org/app/raw/commit/abcd/bad%ZZ.png",
+            "//forge.test/org/app/raw/commit/abcd/pic.png",
+            "docs/pic.png",
+        ] {
+            assert!(
+                parse_forge_media_url(bad, bad, &base).is_none(),
+                "should reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_markdown_and_html_images_without_touching_code_or_links() {
+        let base = public();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let md = format!(
+            "Prefix — 🚀 ![First](https://forge.test/o/r/raw/commit/{sha}/a.png)\n\
+             ![Second [nested]](<https://forge.test/o/r/raw/commit/{sha}/b%201.png> \"title\")\n\
+             [![Linked](https://forge.test/o/r/raw/commit/{sha}/c.png)](https://forge.test/o/r/pulls/1)\n\
+             [Not an image](https://forge.test/o/r/raw/commit/{sha}/link.png)\n\
+             `![Inline code](https://forge.test/o/r/raw/commit/{sha}/code.png)`\n\
+             ```md\n\
+             ![Fenced](https://forge.test/o/r/raw/commit/{sha}/fenced.png)\n\
+             <img src=\"https://forge.test/o/r/raw/commit/{sha}/fenced-html.png\">\n\
+             ```\n\
+             <p><img alt='src=\"decoy\"' src=\"https://forge.test/o/r/raw/commit/{sha}/d.png\" width=\"480\"></p>\n\
+             <!-- <img src=\"https://forge.test/o/r/raw/commit/{sha}/commented.png\"> -->\n\
+             <img src='https://forge.test/api/v1/repos/o/r/raw/e.png?ref=main&amp;x=1'>\n"
+        );
+        let spans = extract_image_spans(&md, &base);
+        let paths: Vec<&str> = spans.iter().map(|s| s.target.path[0].as_str()).collect();
+        assert_eq!(paths, vec!["a.png", "b 1.png", "c.png", "d.png", "e.png"]);
+        assert_eq!(
+            &md[spans[0].range.clone()],
+            format!("https://forge.test/o/r/raw/commit/{sha}/a.png")
+        );
+        assert_eq!(
+            &md[spans[1].range.clone()],
+            format!("https://forge.test/o/r/raw/commit/{sha}/b%201.png")
+        );
+        assert_eq!(
+            &md[spans[4].range.clone()],
+            "https://forge.test/api/v1/repos/o/r/raw/e.png?ref=main&amp;x=1"
+        );
+    }
+
+    #[test]
+    fn store_isolates_users_expires_and_evicts_and_restores() {
+        let store = MediaStore::with_limits(
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+            1024,
+            24,
+            2,
+        );
+        let now = Instant::now();
+        let target = MediaTarget {
+            owner: "o".into(),
+            repo: "r".into(),
+            kind: MediaKind::Raw,
+            rev: Some("main".into()),
+            path: vec!["a.png".into()],
+        };
+        let user_a = [1u8; 32];
+        let user_b = [2u8; 32];
+        let orig = "https://forge.test/o/r/raw/branch/main/a.png";
+
+        let tok_a = store
+            .insert_for_user(
+                user_a,
+                target.clone(),
+                "image/png",
+                PNG_BYTES.to_vec(),
+                orig.into(),
+                now,
+            )
+            .expect("insert a");
+        // Same user reuses token; different user does not see it.
+        assert_eq!(
+            store.get_for_user(user_a, &target, now + Duration::from_secs(10)),
+            Some(tok_a.clone())
+        );
+        assert_eq!(
+            store.get_for_user(user_b, &target, now + Duration::from_secs(10)),
+            None
+        );
+
+        // Capability lookup succeeds before expiry and fails at/after expiry.
+        let hit = store
+            .lookup_at(&tok_a, now + Duration::from_secs(10))
+            .expect("live hit");
+        assert_eq!(hit.media.content_type, "image/png");
+        assert_eq!(hit.media.bytes, PNG_BYTES);
+        assert_eq!(hit.remaining_secs, 50);
+        assert!(
+            store
+                .lookup_at(&tok_a, now + Duration::from_secs(60))
+                .is_none()
+        );
+
+        // Restore works for user_a (preserving fragment) and not for user_b.
+        let base = public();
+        let rewritten = format!(
+            "![pic]({})",
+            build_media_url(&base, &tok_a, Some("gh-dark-mode-only"))
+        );
+        let restored_a =
+            store.restore_markdown_at(&rewritten, user_a, &base, now + Duration::from_secs(120));
+        assert_eq!(restored_a, format!("![pic]({orig}#gh-dark-mode-only)"));
+        let restored_b =
+            store.restore_markdown_at(&rewritten, user_b, &base, now + Duration::from_secs(120));
+        assert_eq!(restored_b, rewritten);
+
+        // Eviction by byte budget (max_cache_bytes = 24, PNG_BYTES = 16 bytes).
+        let target2 = MediaTarget {
+            path: vec!["b.png".into()],
+            ..target.clone()
+        };
+        let t1 = store
+            .insert_for_user(
+                user_a,
+                target.clone(),
+                "image/png",
+                PNG_BYTES.to_vec(),
+                orig.into(),
+                now + Duration::from_secs(70),
+            )
+            .expect("t1");
+        let t2 = store
+            .insert_for_user(
+                user_a,
+                target2,
+                "image/png",
+                PNG_BYTES.to_vec(),
+                orig.into(),
+                now + Duration::from_secs(71),
+            )
+            .expect("t2");
+        assert!(
+            store
+                .lookup_at(&t1, now + Duration::from_secs(72))
+                .is_none()
+        );
+        assert!(
+            store
+                .lookup_at(&t2, now + Duration::from_secs(72))
+                .is_some()
+        );
+    }
+}
