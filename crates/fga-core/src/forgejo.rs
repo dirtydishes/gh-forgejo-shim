@@ -88,6 +88,7 @@ impl Reply {
 /// One upstream JSON body plus its [`Reply::next`].
 type Page = (serde_json::Value, Option<bool>);
 type Memo = Arc<Mutex<HashMap<String, Arc<OnceCell<Result<Page, Error>>>>>>;
+type MediaMemo = Arc<Mutex<HashMap<[u8; 32], Arc<OnceCell<String>>>>>;
 
 /// Credentials and memoized upstream data live only for the incoming request.
 #[derive(Clone)]
@@ -113,6 +114,8 @@ pub struct Session {
     media_budget: Arc<AtomicUsize>,
     /// Markdown bytes this request may still parse for PR media rewriting.
     media_parse_budget: Arc<AtomicUsize>,
+    /// Rewritten PR bodies coalesced across sibling fields (`body` + `bodyHTML`) and aliases.
+    media_memo: MediaMemo,
 }
 
 /// Outcome of fetching one PR image from Forgejo under the dedicated media byte budget.
@@ -362,6 +365,7 @@ impl Forgejo {
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
             media_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_BYTES)),
             media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
+            media_memo: Arc::default(),
         })
     }
 
@@ -500,6 +504,24 @@ impl Session {
                 left.checked_sub(1)
             })
             .is_ok()
+    }
+
+    /// Coalesces concurrent PR body image rewrites (e.g. sibling `body` and `bodyHTML` fields or
+    /// aliases) so each distinct body is parsed and fetched once per request.
+    pub(crate) async fn memoize_media_body<F: Future<Output = String>>(
+        &self,
+        body: &str,
+        rewrite: impl FnOnce() -> F,
+    ) -> String {
+        let key: [u8; 32] = Sha256::digest(body.as_bytes()).into();
+        let cell = self
+            .media_memo
+            .lock()
+            .expect("media memo lock")
+            .entry(key)
+            .or_default()
+            .clone();
+        cell.get_or_init(rewrite).await.clone()
     }
 
     /// Charges `bytes` against this request's Markdown parse budget for media rewriting.
@@ -1020,6 +1042,7 @@ mod tests {
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
             media_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_BYTES)),
             media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
+            media_memo: Arc::default(),
         };
         let result = session.get::<serde_json::Value>(&["slow"], &[]).await;
         assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
@@ -1059,6 +1082,7 @@ mod tests {
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
             media_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_BYTES)),
             media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
+            media_memo: Arc::default(),
         };
         let result = session.text(&["big.diff"], &[]).await;
         assert!(matches!(result, Err(Error::TooLarge)), "{result:?}");
@@ -1105,6 +1129,7 @@ mod tests {
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
             media_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_BYTES)),
             media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
+            media_memo: Arc::default(),
         };
         let result = session.text(&["big.diff"], &[]).await;
         assert!(matches!(result, Err(Error::TooLarge)), "{result:?}");
@@ -1429,6 +1454,7 @@ mod tests {
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
             media_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_BYTES)),
             media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
+            media_memo: Arc::default(),
         };
         let other = session.clone();
         let (a, b) = tokio::join!(
@@ -1469,6 +1495,7 @@ mod tests {
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
             media_budget: Arc::new(AtomicUsize::new(12)),
             media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
+            media_memo: Arc::default(),
         };
 
         // Single image past per-image cap (10 bytes) -> ImageTooLarge, budgets untouched.

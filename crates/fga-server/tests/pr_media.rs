@@ -514,3 +514,92 @@ async fn launcher_mode_without_media_proxy_leaves_body_untouched_and_404s_media_
     .await;
     assert_eq!(s_media, 404);
 }
+
+#[tokio::test]
+async fn cold_cache_body_and_body_html_coalesce_fetches_for_sixteen_images() {
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let fetches_clone = fetches.clone();
+    let body: String = (0..16)
+        .map(|i| format!("![img{i}](https://forge.test/org/priv/raw/commit/{SHA}/docs/img{i}.png)"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let repo_json = || {
+        json!({
+            "id": 1, "name": "priv", "full_name": "org/priv",
+            "owner": {"id": 1, "login": "org", "avatar_url": ""},
+            "private": true, "html_url": "https://forge.test/org/priv",
+            "default_branch": "main", "fork": false, "archived": false,
+            "allow_merge_commits": true, "allow_rebase": true, "allow_squash_merge": false,
+            "permissions": {"admin": false, "push": true, "pull": true}
+        })
+    };
+    let upstream = Router::new()
+        .route(
+            "/api/v1/user",
+            get(|| async {
+                Json(json!({"id": 1, "login": "alice", "full_name": "", "avatar_url": ""}))
+            }),
+        )
+        .route(
+            "/api/v1/repos/org/priv",
+            get(move || async move { Json(repo_json()) }),
+        )
+        .route(
+            "/api/v1/repos/org/priv/pulls/1",
+            get(move || {
+                let body = body.clone();
+                async move {
+                    Json(json!({
+                        "id": 42, "number": 1, "title": "16 images", "body": body,
+                        "state": "open", "merged": false, "draft": false,
+                        "html_url": "https://forge.test/org/priv/pulls/1", "mergeable": true,
+                        "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
+                        "head": {"ref": "feat", "label": "feat", "sha": SHA, "repo": repo_json()},
+                        "base": {"ref": "main", "label": "main", "sha": SHA, "repo": repo_json()},
+                        "user": {"id": 1, "login": "alice", "avatar_url": ""},
+                        "labels": [], "requested_reviewers": []
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/repos/org/priv/raw/{*path}",
+            get(move || {
+                let fetches = fetches_clone.clone();
+                async move {
+                    fetches.fetch_add(1, Ordering::Relaxed);
+                    ([(axum::http::header::CONTENT_TYPE, "image/png")], PNG_BYTES).into_response()
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let host = Host::new(
+        "https://forge.test".parse().unwrap(),
+        Forgejo::new(upstream_url.parse().unwrap()).unwrap(),
+        WipPrefixes::default(),
+    )
+    .with_media_proxy();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(vec![host], "3.19.0".into()).unwrap();
+    tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
+
+    let (status, reply) = graphql(
+        addr,
+        "alice",
+        r#"{ repository(owner:"org", name:"priv") { pullRequest(number:1) { body bodyHTML } } }"#,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(reply.get("errors").is_none(), "{reply}");
+    let pr = &reply["data"]["repository"]["pullRequest"];
+    let md_tokens = extract_media_tokens(pr["body"].as_str().unwrap());
+    let html_tokens = extract_media_tokens(pr["bodyHTML"].as_str().unwrap());
+    assert_eq!(md_tokens.len(), 16);
+    assert_eq!(html_tokens, md_tokens);
+    assert_eq!(fetches.load(Ordering::Relaxed), 16);
+}
