@@ -767,9 +767,13 @@ fn extract_image_spans(body: &str, public_url: &Url) -> Vec<ImageSpan> {
                             && let Some(dest_range) = inline_image_dest_range(body, node_range)
                         {
                             let raw_dest = &body[dest_range.clone()];
-                            let decoded_url = &link.url;
+                            let raw_unescaped = unescape_markdown_dest(raw_dest);
                             if let Some((target, original_without_fragment, fragment)) =
-                                parse_forge_media_url(decoded_url, raw_dest, public_url)
+                                parse_forge_media_url(&link.url, raw_dest, public_url)
+                                && let Some((raw_target, _, raw_fragment)) =
+                                    parse_forge_media_url(&raw_unescaped, raw_dest, public_url)
+                                && raw_target == target
+                                && raw_fragment == fragment
                             {
                                 spans.push(ImageSpan {
                                     range: dest_range,
@@ -881,6 +885,15 @@ fn inline_image_dest_range(body: &str, node_range: Range<usize>) -> Option<Range
                 depth += 1;
                 i += 1;
             }
+            b'<' => {
+                // Skip raw HTML tags or autolinks inside alt text (CommonMark §6.6), respecting
+                // quoted attributes so `](` inside an attribute never ends the alt bracket early.
+                if let Some(after_tag) = skip_html_or_autolink(bytes, i) {
+                    i = after_tag;
+                } else {
+                    i += 1;
+                }
+            }
             b']' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
@@ -949,6 +962,50 @@ fn inline_image_dest_range(body: &str, node_range: Range<usize>) -> Option<Range
     let abs_end = node_range.start + dest_end;
     (body.is_char_boundary(abs_start) && body.is_char_boundary(abs_end))
         .then_some(abs_start..abs_end)
+}
+
+/// Skips a raw HTML tag or autolink starting at `bytes[start] == b'<'`, respecting single- and
+/// double-quoted attributes. Returns the index right after `>` if closed.
+fn skip_html_or_autolink(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = *bytes.get(start + 1)?;
+    if !(first.is_ascii_alphabetic() || matches!(first, b'/' | b'!' | b'?')) {
+        return None;
+    }
+    let mut p = start + 2;
+    let mut quote: Option<u8> = None;
+    while p < bytes.len() {
+        let b = bytes[p];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(p + 1);
+        }
+        p += 1;
+    }
+    None
+}
+
+/// Unescapes CommonMark backslash-escaped ASCII punctuation and basic HTML entities in a raw
+/// inline image destination so it can be independently verified against comrak's `link.url`.
+fn unescape_markdown_dest(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(&next) = chars.peek()
+            && next.is_ascii_punctuation()
+        {
+            out.push(next);
+            chars.next();
+            continue;
+        }
+        out.push(c);
+    }
+    unescape_html_attr(&out)
 }
 
 /// Scans an HTML inline/block slice for `<img ... src="...">` tags and records matching Forgejo
@@ -1490,5 +1547,29 @@ mod tests {
         let spans = extract_image_spans(&deep, &base);
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].target.path, vec!["top.png"]);
+    }
+
+    #[test]
+    fn verifies_raw_dest_against_comrak_for_html_in_alt_and_multiline_blockquotes() {
+        let base = public();
+        // Raw HTML in alt text containing `](` must not mislocate the destination into the alt text.
+        let html_alt =
+            r#"![<a title="](foo)">x</a>](https://forge.test/o/r/raw/branch/main/a.png)"#;
+        let spans = extract_image_spans(html_alt, &base);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            &html_alt[spans[0].range.clone()],
+            "https://forge.test/o/r/raw/branch/main/a.png"
+        );
+
+        // Blockquote-wrapped multiline image destination must never corrupt the `>` prefix.
+        let bq = "> ![alt](\n> https://forge.test/o/r/raw/branch/main/a.png)";
+        let spans = extract_image_spans(bq, &base);
+        assert!(
+            spans
+                .iter()
+                .all(|s| &bq[s.range.clone()] != ">" && !bq[s.range.clone()].contains('>')),
+            "must never overwrite blockquote marker"
+        );
     }
 }
