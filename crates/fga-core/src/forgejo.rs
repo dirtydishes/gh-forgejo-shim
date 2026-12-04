@@ -108,8 +108,23 @@ pub struct Session {
     items: Arc<ItemReads>,
     /// Uncached media fetches this request may still ask Forgejo for ([`MAX_REQUEST_MEDIA_FETCHES`]).
     media_fetches: Arc<AtomicUsize>,
+    /// Bytes this request may still read from Forgejo for PR media rewriting, separate from
+    /// `budget` so image downloads never starve the rest of a GraphQL query.
+    media_budget: Arc<AtomicUsize>,
     /// Markdown bytes this request may still parse for PR media rewriting.
     media_parse_budget: Arc<AtomicUsize>,
+}
+
+/// Outcome of fetching one PR image from Forgejo under the dedicated media byte budget.
+pub(crate) enum MediaBytesError {
+    /// The single image exceeded `max_bytes` (safe to negatively cache).
+    ImageTooLarge,
+    /// The request's dedicated media byte budget ran out (transient; never negatively cached).
+    BudgetExhausted,
+    /// Upstream refused or lacked the file (404/403/missing scope; safe to negatively cache).
+    Rejected,
+    /// Timeout or upstream 5xx/transport error (transient; never negatively cached).
+    Transient,
 }
 
 /// Reads one request may make once for each item of a list: a comment's reactions, an issue's
@@ -153,6 +168,9 @@ const MAX_REQUEST_RENDERED_BYTES: usize = 1024 * 1024;
 pub const MAX_REQUEST_COMMIT_COUNTS: usize = 4;
 /// Distinct uncached images one request may fetch from Forgejo for server-mode PR descriptions.
 pub const MAX_REQUEST_MEDIA_FETCHES: usize = 16;
+/// Total image bytes one request may read from Forgejo for PR media rewriting, isolated from
+/// [`MAX_REQUEST_BYTES`] so PR images can never starve sibling GraphQL fields.
+const MAX_REQUEST_MEDIA_BYTES: usize = 16 * 1024 * 1024;
 /// Total Markdown bytes one request may parse when scanning for Forgejo-hosted PR images.
 const MAX_REQUEST_MEDIA_PARSE_BYTES: usize = 256 * 1024;
 
@@ -342,6 +360,7 @@ impl Forgejo {
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
             items: Arc::default(),
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
+            media_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_BYTES)),
             media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
         })
     }
@@ -358,30 +377,6 @@ impl Forgejo {
         authorization: &str,
         budget: &AtomicUsize,
     ) -> Result<Reply, Error> {
-        self.send_limited(
-            method,
-            segments,
-            query,
-            body,
-            authorization,
-            budget,
-            MAX_RESPONSE_BYTES,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn send_limited<B: serde::Serialize + ?Sized>(
-        &self,
-        method: Method,
-        segments: &[&str],
-        query: &[(&str, String)],
-        body: Option<&B>,
-        authorization: &str,
-        budget: &AtomicUsize,
-        max_response_bytes: usize,
-    ) -> Result<Reply, Error> {
-        let cap = max_response_bytes.min(MAX_RESPONSE_BYTES);
         if segments.iter().any(|segment| climbs(segment)) {
             return Err(Error::NotFound);
         }
@@ -413,13 +408,13 @@ impl Forgejo {
         // A declared length past the cap fails before any of the body is read.
         if response
             .content_length()
-            .is_some_and(|length| length > cap as u64)
+            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
         {
             return Err(Error::TooLarge);
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            if body.len() + chunk.len() > cap
+            if body.len() + chunk.len() > MAX_RESPONSE_BYTES
                 || budget
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                         left.checked_sub(chunk.len())
@@ -665,31 +660,77 @@ impl Session {
         Ok(reply.body)
     }
 
-    /// An unmemoized read capped at `max_bytes` and at most `timeout` within the request's
-    /// remaining deadline, so an oversized or slow image never starves the rest of a GraphQL read.
-    pub(crate) async fn bytes_limited(
+    /// An unmemoized media read capped at `max_bytes` per image and charged only to this
+    /// request's dedicated media byte budget (`media_budget`), never to `self.budget`, so PR
+    /// images can never starve sibling GraphQL reads.
+    pub(crate) async fn media_bytes(
         &self,
         segments: &[&str],
         query: &[(&str, String)],
         max_bytes: usize,
         timeout: Duration,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Vec<u8>, MediaBytesError> {
+        let cap = max_bytes.min(MAX_RESPONSE_BYTES);
+        if segments.iter().any(|segment| climbs(segment)) {
+            return Err(MediaBytesError::Rejected);
+        }
+        let mut url = self.forgejo.base.clone();
+        url.path_segments_mut()
+            .map_err(|_| MediaBytesError::Transient)?
+            .pop_if_empty()
+            .extend(["api", "v1"])
+            .extend(segments);
         let deadline = self.deadline.min(tokio::time::Instant::now() + timeout);
-        let reply = ok(tokio::time::timeout_at(
-            deadline,
-            self.forgejo.send_limited::<()>(
-                Method::GET,
-                segments,
-                query,
-                None,
-                &self.authorization,
-                &self.budget,
-                max_bytes,
-            ),
-        )
-        .await
-        .map_err(|_| Error::Timeout)??)?;
-        Ok(reply.body)
+        let read = async {
+            let mut response = self
+                .forgejo
+                .client
+                .request(Method::GET, url)
+                .query(query)
+                .header(AUTHORIZATION, &self.authorization)
+                .send()
+                .await
+                .map_err(|_| MediaBytesError::Transient)?;
+            let status = response.status();
+            if status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN {
+                return Err(MediaBytesError::Rejected);
+            }
+            if !status.is_success() {
+                return Err(MediaBytesError::Transient);
+            }
+            if let Some(length) = response.content_length() {
+                if length > cap as u64 {
+                    return Err(MediaBytesError::ImageTooLarge);
+                }
+                if length > self.media_budget.load(Ordering::Relaxed) as u64 {
+                    return Err(MediaBytesError::BudgetExhausted);
+                }
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| MediaBytesError::Transient)?
+            {
+                if body.len() + chunk.len() > cap {
+                    return Err(MediaBytesError::ImageTooLarge);
+                }
+                if self
+                    .media_budget
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                        left.checked_sub(chunk.len())
+                    })
+                    .is_err()
+                {
+                    return Err(MediaBytesError::BudgetExhausted);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(body)
+        };
+        tokio::time::timeout_at(deadline, read)
+            .await
+            .map_err(|_| MediaBytesError::Transient)?
     }
 
     pub async fn statuses(
@@ -977,6 +1018,7 @@ mod tests {
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
             items: Arc::default(),
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
+            media_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_BYTES)),
             media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
         };
         let result = session.get::<serde_json::Value>(&["slow"], &[]).await;
@@ -1015,6 +1057,7 @@ mod tests {
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
             items: Arc::default(),
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
+            media_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_BYTES)),
             media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
         };
         let result = session.text(&["big.diff"], &[]).await;
@@ -1060,6 +1103,7 @@ mod tests {
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
             items: Arc::default(),
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
+            media_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_BYTES)),
             media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
         };
         let result = session.text(&["big.diff"], &[]).await;
@@ -1383,6 +1427,7 @@ mod tests {
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
             items: Arc::default(),
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
+            media_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_BYTES)),
             media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
         };
         let other = session.clone();
@@ -1395,6 +1440,68 @@ mod tests {
         assert_eq!(session.text(&["one"], &[]).await.unwrap(), "12345678");
         let result = session.clone().text(&["two"], &[]).await;
         assert!(matches!(result, Err(Error::TooLarge)), "{result:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn media_bytes_uses_its_own_budget_and_distinguishes_oversize_from_exhaustion() {
+        let upstream = axum::Router::new()
+            .route("/api/v1/ok", axum::routing::get(|| async { "12345678" }))
+            .route(
+                "/api/v1/too-big",
+                axum::routing::get(|| async { "1234567890123456" }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let session = Session {
+            forgejo: Forgejo::new(base.parse().unwrap()).unwrap(),
+            authorization: "token disposable".into(),
+            token_hash: [0; 32],
+            viewer: serde_json::from_value(serde_json::json!({"id":1,"login":"t","avatar_url":""}))
+                .unwrap(),
+            memo: Memo::default(),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+            budget: Arc::new(AtomicUsize::new(10)),
+            render_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_RENDERED_BYTES)),
+            counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
+            items: Arc::default(),
+            media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
+            media_budget: Arc::new(AtomicUsize::new(12)),
+            media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
+        };
+
+        // Single image past per-image cap (10 bytes) -> ImageTooLarge, budgets untouched.
+        assert!(matches!(
+            session
+                .media_bytes(&["too-big"], &[], 10, Duration::from_secs(2))
+                .await,
+            Err(MediaBytesError::ImageTooLarge)
+        ));
+        assert_eq!(session.budget.load(Ordering::Relaxed), 10);
+        assert_eq!(session.media_budget.load(Ordering::Relaxed), 12);
+
+        // First 8-byte image succeeds, leaving 4 bytes in media_budget and all 10 in budget.
+        assert_eq!(
+            session
+                .media_bytes(&["ok"], &[], 10, Duration::from_secs(2))
+                .await
+                .ok()
+                .as_deref(),
+            Some(b"12345678".as_slice())
+        );
+        assert_eq!(session.budget.load(Ordering::Relaxed), 10);
+        assert_eq!(session.media_budget.load(Ordering::Relaxed), 4);
+
+        // Second 8-byte image exceeds remaining media_budget (4) -> BudgetExhausted (not
+        // ImageTooLarge), and GraphQL's own `budget` still serves its 8-byte read.
+        assert!(matches!(
+            session
+                .media_bytes(&["ok"], &[], 10, Duration::from_secs(2))
+                .await,
+            Err(MediaBytesError::BudgetExhausted)
+        ));
+        assert_eq!(session.text(&["ok"], &[]).await.unwrap(), "12345678");
         server.abort();
     }
 }
