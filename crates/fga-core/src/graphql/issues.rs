@@ -162,7 +162,8 @@ impl Issue {
             .issue_reactions(&self.owner, &self.repo, self.source.number)
             .await
             .map_err(error)?;
-        Ok(Some(reaction_groups(reactions, &session.viewer.login)))
+        // Null once the request has spent its item reads: unknown, not none.
+        Ok(reactions.map(|reactions| reaction_groups(reactions, &session.viewer.login)))
     }
     /// The issue's author, or a repository writer, may edit it (`routers/api/v1/repo/issue.go`,
     /// `EditIssue`): its title and body, and whether it is open. Labels and assignees take a writer.
