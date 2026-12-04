@@ -462,6 +462,9 @@ returns GitHub's empty or null value, never an error.
 | `Team.combinedSlug`, `avatarUrl` | `org/team`; null, as Forgejo teams have no avatar |
 | `PullRequest.stack`, `stackEntry` | null: Forgejo has no stacked pull requests |
 | `timelineItems(itemTypes:)` | merge queue events only, and always none, since Forgejo has no merge queue. Any other kind, or no `itemTypes` (absent or empty), is an error rather than an empty timeline the pull request may not have |
+| `Issue.timelineItems(itemTypes:)` | the issue's timeline: `close` and `reopen`; `label` (body `1` adds, empty removes; a deleted label's event is left out); `assignees` (`removed_assignee` unassigns); `change_title`; `issue_ref`, `pull_ref` and `comment_ref` as `CrossReferencedEvent`, whose `source` is the issue or PR read under the caller's token, a null node when it can't be read. Those eight kinds only: any other, or none named, is an error. A page names `first` or `last`, of at most 100 |
+| `Issue.reactionGroups`, `IssueComment.reactionGroups` | Forgejo's reactions (`issues/{n}/reactions`, `issues/comments/{id}/reactions`) in GitHub's eight groups, with `reactors` and `viewerHasReacted`. Reactions GitHub has no content for are left out. One request reads at most 250 reaction lists or reference sources (`MAX_REQUEST_ITEM_READS`), eight at a time, and the rest read as null |
+| `Issue.viewerCanUpdate`, `viewerCanClose`, `viewerCanReopen` | the viewer wrote the issue or may push to the repository, which isn't archived |
 
 **REST.** Each route reads everything from Forgejo, then pages it as GitHub does: `per_page` (30
 unless asked, at most 100), `page`, and a `Link` header when there is more than one page, which

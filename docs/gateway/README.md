@@ -69,7 +69,10 @@ request. Concurrent GraphQL fields share each upstream response, including error
 The GraphQL subset covers gh's PR read documents, introspection, PR node lookup, checks, reviews,
 review requests, an issue's pin (`isPinned`) and the open or merged PRs that close it on merge
 (`closedByPullRequestsReferences`: each PR's newest `closes` or `reopens` reference on the issue's
-timeline, as Forgejo applies it), and empty project connections: `projectItems`, and `projectCards`
+timeline, as Forgejo applies it, and closed ones too with `includeClosedPrs`), what T3 Code's
+issue view reads (an issue's and its comments' `reactionGroups`, `viewerCanUpdate`,
+`viewerCanClose`, `viewerCanReopen`, and `timelineItems` for closed, reopened, labeled, unlabeled,
+assigned, unassigned, renamed and cross-referenced events), and empty project connections: `projectItems`, and `projectCards`
 for classic projects, which Forgejo lacks. Its mutations cover `gh pr create`, `comment`, `edit`,
 `close`, `reopen`, `ready` (both ways) and `merge`, including auto-merge, `gh issue comment`, and a
 non-interactive `gh issue create` with a title and body ([DESIGN.md](DESIGN.md) lists the flags it

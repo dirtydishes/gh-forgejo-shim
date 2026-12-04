@@ -167,6 +167,9 @@ impl Issue {
     }
     /// The issue's author, or a repository writer, may edit it (`routers/api/v1/repo/issue.go`,
     /// `EditIssue`): its title and body, and whether it is open. Labels and assignees take a writer.
+    /// Forgejo checks write access to the issues unit, which its API doesn't report; code write
+    /// access stands in for it, as [`viewer_may_change`] says, so a team with different access to
+    /// the two can read wrong here.
     async fn viewer_can_update(&self, ctx: &Context<'_>) -> async_graphql::Result<bool> {
         self.viewer_may_change(ctx).await
     }
