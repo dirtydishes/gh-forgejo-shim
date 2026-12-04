@@ -7,7 +7,7 @@ impl Session {
     /// and hidden references and sends no links, so a short page proves nothing; without `page` it
     /// returns every event, and `null` for none, and a `null` entry for an event it failed to
     /// convert (`routers/api/v1/repo/issue_comment.go:199-233`).
-    async fn timeline(
+    pub async fn timeline(
         &self,
         owner: &str,
         repo: &str,
@@ -30,8 +30,8 @@ impl Session {
     }
 
     /// The PRs that close, or would close, an issue when merged: GitHub's
-    /// `closedByPullRequestsReferences` with its default `includeClosedPrs: false`, which lists open
-    /// and merged PRs but not closed unmerged ones. A closing keyword in a PR's title or description
+    /// `closedByPullRequestsReferences`. Its default `includeClosedPrs: false` lists open and merged
+    /// PRs but not closed unmerged ones; `include_closed` lists those too. A closing keyword in a PR's title or description
     /// (`pull_ref`) or in a comment on it (`comment_ref`) is a cross-reference from that PR whose
     /// action is `closes` or `reopens`, `neutered` once the keyword is edited away. On merge Forgejo
     /// applies each PR's newest `closes` or `reopens` reference to the issue
@@ -42,6 +42,7 @@ impl Session {
         owner: &str,
         repo: &str,
         number: i32,
+        include_closed: bool,
     ) -> Result<Vec<(String, String, i32)>, Error> {
         // Per source PR, its newest deciding reference.
         struct Decision {
@@ -79,9 +80,63 @@ impl Session {
         }
         Ok(pulls
             .into_iter()
-            .filter(|(_, decision)| decision.closes && decision.open_or_merged)
+            .filter(|(_, decision)| decision.closes && (include_closed || decision.open_or_merged))
             .map(|(key, _)| key)
             .collect())
+    }
+
+    /// Everyone's reactions to an issue, oldest first. Forgejo pages them and answers `null` for
+    /// none.
+    pub async fn issue_reactions(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: i32,
+    ) -> Result<Vec<Reaction>, Error> {
+        let segments = [
+            "repos",
+            owner,
+            repo,
+            "issues",
+            &number.to_string(),
+            "reactions",
+        ];
+        let mut reactions = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let query = [("limit", PAGE_SIZE.to_string()), ("page", page.to_string())];
+            let (batch, next): (Option<Vec<Reaction>>, _) = self.page(&segments, &query).await?;
+            let batch = batch.unwrap_or_default();
+            let count = batch.len();
+            reactions.extend(batch);
+            if !next.unwrap_or(count >= PAGE_SIZE) {
+                return Ok(reactions);
+            }
+        }
+        Err(Error::Upstream)
+    }
+
+    /// Everyone's reactions to a comment, which Forgejo sends unpaged, and `null` for none.
+    pub async fn comment_reactions(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment: i64,
+    ) -> Result<Vec<Reaction>, Error> {
+        let reactions: Option<Vec<Reaction>> = self
+            .get(
+                &[
+                    "repos",
+                    owner,
+                    repo,
+                    "issues",
+                    "comments",
+                    &comment.to_string(),
+                    "reactions",
+                ],
+                &[],
+            )
+            .await?;
+        Ok(reactions.unwrap_or_default())
     }
 
     pub async fn auto_merge_event(

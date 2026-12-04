@@ -232,35 +232,131 @@ pub enum ReactionContent {
     Rocket,
     Eyes,
 }
-#[derive(SimpleObject)]
+/// The emoji reactions to one issue, pull request or comment, by content.
 pub struct ReactionGroup {
     pub content: ReactionContent,
-    pub users: ReactingUserConnection,
+    /// Who reacted with it, oldest first.
+    pub reactors: Vec<forgejo::User>,
+    /// The viewer's login, for `viewerHasReacted`.
+    pub viewer: String,
+}
+#[Object]
+impl ReactionGroup {
+    async fn content(&self) -> ReactionContent {
+        self.content
+    }
+    async fn users(&self) -> ReactingUserConnection {
+        ReactingUserConnection {
+            total_count: i32::try_from(self.reactors.len()).unwrap_or(i32::MAX),
+        }
+    }
+    async fn viewer_has_reacted(&self) -> bool {
+        self.reactors
+            .iter()
+            .any(|user| user.login.eq_ignore_ascii_case(&self.viewer))
+    }
+    async fn reactors(
+        &self,
+        first: Option<i32>,
+        last: Option<i32>,
+        after: Option<String>,
+        before: Option<String>,
+    ) -> async_graphql::Result<ReactorConnection> {
+        let reactors = self
+            .reactors
+            .iter()
+            .cloned()
+            .map(|user| Reactor::User(User(user)))
+            .collect();
+        Ok(page(reactors, first, last, after, before)?.into())
+    }
 }
 #[derive(SimpleObject)]
 pub struct ReactingUserConnection {
     pub total_count: i32,
 }
+/// Who can react. Forgejo's reactors are all users.
+#[derive(Clone, Union)]
+pub enum Reactor {
+    User(User),
+    Bot(Bot),
+    Organization(Organization),
+    Mannequin(Mannequin),
+}
+/// GitHub's placeholder for an imported account. Forgejo has none, so the gateway never sends one;
+/// the type exists for the fragments clients spread on it.
+#[derive(Clone, SimpleObject)]
+pub struct Mannequin {
+    pub login: String,
+}
+#[derive(SimpleObject)]
+pub struct ReactorConnection {
+    pub nodes: Option<Vec<Option<Reactor>>>,
+    pub total_count: i32,
+    pub page_info: PageInfo,
+}
+impl From<Page<Reactor>> for ReactorConnection {
+    fn from(p: Page<Reactor>) -> Self {
+        Self {
+            nodes: Some(p.nodes.into_iter().map(Some).collect()),
+            total_count: p.total,
+            page_info: p.info,
+        }
+    }
+}
+/// What clients spread GitHub's reaction fragments on.
+#[derive(Interface)]
+#[graphql(field(name = "reaction_groups", ty = "Option<Vec<ReactionGroup>>"))]
+pub enum Reactable {
+    Issue(Issue),
+    IssueComment(IssueComment),
+    PullRequest(PullRequest),
+    PullRequestReview(PullRequestReview),
+}
 
+/// GitHub's eight reaction groups, in its order, each with the Forgejo reactions of its content.
+/// GitHub sends every group, reacted to or not. Forgejo's other reactions, which a forge's admin
+/// may allow, have no GitHub content and are left out.
+pub fn reaction_groups(reactions: Vec<forgejo::Reaction>, viewer: &str) -> Vec<ReactionGroup> {
+    let mut groups: Vec<ReactionGroup> = [
+        ReactionContent::ThumbsUp,
+        ReactionContent::ThumbsDown,
+        ReactionContent::Laugh,
+        ReactionContent::Hooray,
+        ReactionContent::Confused,
+        ReactionContent::Heart,
+        ReactionContent::Rocket,
+        ReactionContent::Eyes,
+    ]
+    .into_iter()
+    .map(|content| ReactionGroup {
+        content,
+        reactors: Vec::new(),
+        viewer: viewer.to_owned(),
+    })
+    .collect();
+    for reaction in reactions {
+        let content = match reaction.content.as_str() {
+            "+1" => ReactionContent::ThumbsUp,
+            "-1" => ReactionContent::ThumbsDown,
+            "laugh" => ReactionContent::Laugh,
+            "hooray" => ReactionContent::Hooray,
+            "confused" => ReactionContent::Confused,
+            "heart" => ReactionContent::Heart,
+            "rocket" => ReactionContent::Rocket,
+            "eyes" => ReactionContent::Eyes,
+            _ => continue,
+        };
+        if let Some(group) = groups.iter_mut().find(|group| group.content == content) {
+            group.reactors.push(reaction.user);
+        }
+    }
+    groups
+}
+
+/// Every reaction group, empty: for what the gateway doesn't read reactions on yet.
 pub fn no_reactions() -> Option<Vec<ReactionGroup>> {
-    Some(
-        [
-            ReactionContent::ThumbsUp,
-            ReactionContent::ThumbsDown,
-            ReactionContent::Laugh,
-            ReactionContent::Hooray,
-            ReactionContent::Confused,
-            ReactionContent::Heart,
-            ReactionContent::Rocket,
-            ReactionContent::Eyes,
-        ]
-        .into_iter()
-        .map(|content| ReactionGroup {
-            content,
-            users: ReactingUserConnection { total_count: 0 },
-        })
-        .collect(),
-    )
+    Some(reaction_groups(Vec::new(), ""))
 }
 
 #[derive(Clone)]
@@ -366,7 +462,7 @@ impl PullRequestReview {
         let nodes = review_comments(ctx, self).await?;
         Ok(page(nodes, first, last, after, before)?.into())
     }
-    async fn reaction_groups(&self) -> Option<Vec<ReactionGroup>> {
+    pub(super) async fn reaction_groups(&self) -> Option<Vec<ReactionGroup>> {
         no_reactions()
     }
 }
@@ -429,8 +525,17 @@ impl IssueComment {
     async fn minimized_reason(&self) -> Option<String> {
         None
     }
-    async fn reaction_groups(&self) -> Option<Vec<ReactionGroup>> {
-        no_reactions()
+    /// Read for each comment: Forgejo's comment lists carry no reactions.
+    pub(super) async fn reaction_groups(
+        &self,
+        ctx: &Context<'_>,
+    ) -> async_graphql::Result<Option<Vec<ReactionGroup>>> {
+        let reactions = ctx
+            .data_unchecked::<Session>()
+            .comment_reactions(&self.owner, &self.repo, self.source.id)
+            .await
+            .map_err(error)?;
+        Ok(Some(reaction_groups(reactions, &self.viewer)))
     }
     /// A comment on a pull request links under its GitHub-style URL.
     async fn url(&self) -> Uri {

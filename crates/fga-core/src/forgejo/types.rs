@@ -418,6 +418,30 @@ pub struct TimelineEvent {
     /// For a cross-reference, the issue or PR it was made from.
     #[serde(default)]
     pub ref_issue: Option<RefIssue>,
+    /// The event's text. A `label` event's is `1` when the label was added and empty when it was
+    /// removed (`models/issues/issue_label.go`, `newIssueLabel` and `deleteIssueLabel`).
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub body: String,
+    /// A `label` event's label.
+    #[serde(default)]
+    pub label: Option<Label>,
+    /// An `assignees` event's user, and whether it took them off the issue.
+    #[serde(default)]
+    pub assignee: Option<User>,
+    #[serde(default)]
+    pub removed_assignee: bool,
+    /// A `change_title` event's titles.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub old_title: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub new_title: String,
+}
+/// One person's reaction to an issue or a comment. Forgejo's `content` is the reaction's name, such
+/// as `+1` or `heart`, from the forge's `ALLOWED_REACTIONS`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Reaction {
+    pub user: User,
+    pub content: String,
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct RefIssue {

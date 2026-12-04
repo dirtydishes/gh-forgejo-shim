@@ -836,6 +836,7 @@
    },
    "url": "https://forge.test/api/v1/repos/e2e/demo/git/commits/d1af82ca1f38838d9316683eab5811e751b3474a"
   },
+  "/api/v1/repos/e2e/demo/issues/comments/5/reactions": null,
   "/api/v1/repos/e2e/demo/issues/1/comments": [
    {
     "assets": [],

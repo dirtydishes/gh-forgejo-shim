@@ -46,6 +46,11 @@ impl Issue {
             repo: repo.into(),
         }
     }
+    async fn viewer_may_change(&self, ctx: &Context<'_>) -> async_graphql::Result<bool> {
+        let viewer = &ctx.data_unchecked::<forgejo::Session>().viewer.login;
+        let author = self.source.user.login.eq_ignore_ascii_case(viewer);
+        viewer_may_change(ctx, &self.owner, &self.repo, author).await
+    }
 }
 #[Object]
 impl Issue {
@@ -148,8 +153,50 @@ impl Issue {
         )?
         .into())
     }
-    async fn reaction_groups(&self) -> Option<Vec<ReactionGroup>> {
-        no_reactions()
+    pub(super) async fn reaction_groups(
+        &self,
+        ctx: &Context<'_>,
+    ) -> async_graphql::Result<Option<Vec<ReactionGroup>>> {
+        let session = ctx.data_unchecked::<forgejo::Session>();
+        let reactions = session
+            .issue_reactions(&self.owner, &self.repo, self.source.number)
+            .await
+            .map_err(error)?;
+        Ok(Some(reaction_groups(reactions, &session.viewer.login)))
+    }
+    /// The issue's author, or a repository writer, may edit it (`routers/api/v1/repo/issue.go`,
+    /// `EditIssue`): its title and body, and whether it is open. Labels and assignees take a writer.
+    async fn viewer_can_update(&self, ctx: &Context<'_>) -> async_graphql::Result<bool> {
+        self.viewer_may_change(ctx).await
+    }
+    async fn viewer_can_close(&self, ctx: &Context<'_>) -> async_graphql::Result<bool> {
+        self.viewer_may_change(ctx).await
+    }
+    async fn viewer_can_reopen(&self, ctx: &Context<'_>) -> async_graphql::Result<bool> {
+        self.viewer_may_change(ctx).await
+    }
+    /// The events among `itemTypes` that Forgejo records ([`issue_timeline_items`]).
+    async fn timeline_items(
+        &self,
+        ctx: &Context<'_>,
+        item_types: Option<Vec<IssueTimelineItemsItemType>>,
+        first: Option<i32>,
+        last: Option<i32>,
+        after: Option<String>,
+        before: Option<String>,
+    ) -> async_graphql::Result<IssueTimelineItemsConnection> {
+        issue_timeline_items(
+            ctx,
+            self,
+            item_types,
+            Window {
+                first,
+                last,
+                after,
+                before,
+            },
+        )
+        .await
     }
     async fn comments(
         &self,
@@ -187,11 +234,13 @@ impl Issue {
     async fn is_pinned(&self) -> Option<bool> {
         Some(self.source.pin_order > 0)
     }
-    /// The open or merged PRs that close this issue on merge ([`forgejo::Session::closing_pulls`]).
-    /// A PR the token can't read is left out rather than failing the field.
+    /// The open or merged PRs that close this issue on merge, and with `includeClosedPrs` the
+    /// closed ones too ([`forgejo::Session::closing_pulls`]). A PR the token can't read is left
+    /// out rather than failing the field.
     async fn closed_by_pull_requests_references(
         &self,
         ctx: &Context<'_>,
+        #[graphql(default_with = "Some(false)")] include_closed_prs: Option<bool>,
         first: Option<i32>,
         last: Option<i32>,
         after: Option<String>,
@@ -199,7 +248,12 @@ impl Issue {
     ) -> async_graphql::Result<Option<PullRequestConnection>> {
         let session = ctx.data_unchecked::<forgejo::Session>();
         let references = session
-            .closing_pulls(&self.owner, &self.repo, self.source.number)
+            .closing_pulls(
+                &self.owner,
+                &self.repo,
+                self.source.number,
+                include_closed_prs.unwrap_or(false),
+            )
             .await
             .map_err(error)?;
         let mut pulls = Vec::new();
