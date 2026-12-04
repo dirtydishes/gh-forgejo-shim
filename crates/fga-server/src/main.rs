@@ -17,7 +17,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.public_url,
         Forgejo::new(config.forgejo_url)?,
         config.wip_prefixes,
-    );
+    )
+    .with_media_proxy();
     let state = AppState::new(vec![host], config.ghes_version)?;
     let router = app(state);
     if let Some((cert, key)) = config.tls {
