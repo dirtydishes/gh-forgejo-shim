@@ -102,15 +102,34 @@ impl PullRequest {
     async fn title(&self, ctx: &Context<'_>) -> &str {
         map::title(&self.source, ctx.data_unchecked::<map::WipPrefixes>())
     }
-    async fn body(&self) -> &str {
-        &self.source.body
+    async fn body(&self, ctx: &Context<'_>) -> String {
+        match (
+            ctx.data_opt::<crate::media::MediaStore>(),
+            ctx.data_opt::<Url>(),
+        ) {
+            (Some(media), Some(public)) => {
+                media
+                    .rewrite_markdown(&self.source.body, ctx.data_unchecked::<Session>(), public)
+                    .await
+            }
+            _ => self.source.body.clone(),
+        }
     }
     #[graphql(name = "bodyHTML")]
     async fn body_html(&self, ctx: &Context<'_>) -> Html {
-        Html(
-            ctx.data_unchecked::<Session>()
-                .body_html(&self.source.body, ctx.data_opt::<url::Url>()),
-        )
+        let session = ctx.data_unchecked::<Session>();
+        let public = ctx.data_opt::<Url>();
+        let rewritten;
+        let body = match (ctx.data_opt::<crate::media::MediaStore>(), public) {
+            (Some(media), Some(public)) => {
+                rewritten = media
+                    .rewrite_markdown(&self.source.body, session, public)
+                    .await;
+                rewritten.as_str()
+            }
+            _ => self.source.body.as_str(),
+        };
+        Html(session.body_html(body, public))
     }
     async fn url(&self) -> Uri {
         Uri(map::pull_web_url(&self.source.html_url))

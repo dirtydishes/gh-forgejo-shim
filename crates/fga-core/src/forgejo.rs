@@ -94,6 +94,7 @@ type Memo = Arc<Mutex<HashMap<String, Arc<OnceCell<Result<Page, Error>>>>>>;
 pub struct Session {
     pub forgejo: Forgejo,
     authorization: String,
+    token_hash: [u8; 32],
     pub viewer: User,
     memo: Memo,
     deadline: tokio::time::Instant,
@@ -105,6 +106,8 @@ pub struct Session {
     counts: Arc<AtomicUsize>,
     /// Reads made once for each item of a list ([`Session::item_read`]).
     items: Arc<ItemReads>,
+    /// Uncached media fetches this request may still ask Forgejo for ([`MAX_REQUEST_MEDIA_FETCHES`]).
+    media_fetches: Arc<AtomicUsize>,
 }
 
 /// Reads one request may make once for each item of a list: a comment's reactions, an issue's
@@ -146,6 +149,8 @@ const MAX_REQUEST_RENDERED_BYTES: usize = 1024 * 1024;
 /// between two commits to return one number, work no output or document limit sees, so a
 /// document that names many pull requests counts only the first few. T3 Code asks for one.
 pub const MAX_REQUEST_COMMIT_COUNTS: usize = 4;
+/// Distinct uncached images one request may fetch from Forgejo for server-mode PR descriptions.
+pub const MAX_REQUEST_MEDIA_FETCHES: usize = 16;
 
 /// Map Forgejo's error statuses onto the gateway's errors; success passes through.
 fn ok(reply: Reply) -> Result<Reply, Error> {
@@ -324,6 +329,7 @@ impl Forgejo {
         Ok(Session {
             forgejo: self.clone(),
             authorization: authorization.to_owned(),
+            token_hash: key,
             viewer,
             memo: Arc::default(),
             deadline: tokio::time::Instant::now() + Duration::from_secs(10),
@@ -331,6 +337,7 @@ impl Forgejo {
             render_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_RENDERED_BYTES)),
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
             items: Arc::default(),
+            media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
         })
     }
 
@@ -346,6 +353,30 @@ impl Forgejo {
         authorization: &str,
         budget: &AtomicUsize,
     ) -> Result<Reply, Error> {
+        self.send_limited(
+            method,
+            segments,
+            query,
+            body,
+            authorization,
+            budget,
+            MAX_RESPONSE_BYTES,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_limited<B: serde::Serialize + ?Sized>(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, String)],
+        body: Option<&B>,
+        authorization: &str,
+        budget: &AtomicUsize,
+        max_response_bytes: usize,
+    ) -> Result<Reply, Error> {
+        let cap = max_response_bytes.min(MAX_RESPONSE_BYTES);
         if segments.iter().any(|segment| climbs(segment)) {
             return Err(Error::NotFound);
         }
@@ -377,13 +408,13 @@ impl Forgejo {
         // A declared length past the cap fails before any of the body is read.
         if response
             .content_length()
-            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+            .is_some_and(|length| length > cap as u64)
         {
             return Err(Error::TooLarge);
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            if body.len() + chunk.len() > MAX_RESPONSE_BYTES
+            if body.len() + chunk.len() > cap
                 || budget
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                         left.checked_sub(chunk.len())
@@ -454,6 +485,21 @@ impl Session {
     /// answer goes without that data ([`crate::scopes`]).
     pub(crate) fn hidden(&self, scope: &str) {
         crate::scopes::warn_hidden(self.forgejo.base.as_str(), scope);
+    }
+
+    /// SHA-256 digest of this session's presented token, for partitioning per-token caches without
+    /// retaining the credential itself.
+    pub(crate) fn token_hash(&self) -> [u8; 32] {
+        self.token_hash
+    }
+
+    /// Takes one of this request's uncached media fetches; false once they're spent.
+    pub(crate) fn take_media_fetch(&self) -> bool {
+        self.media_fetches
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
     }
 
     /// Takes one of this request's commit counts; false once they're spent.
@@ -602,6 +648,33 @@ impl Session {
         query: &[(&str, String)],
     ) -> Result<Vec<u8>, Error> {
         let reply = ok(self.send::<()>(Method::GET, segments, query, None).await?)?;
+        Ok(reply.body)
+    }
+
+    /// An unmemoized read capped at `max_bytes` and at most `timeout` within the request's
+    /// remaining deadline, so an oversized or slow image never starves the rest of a GraphQL read.
+    pub(crate) async fn bytes_limited(
+        &self,
+        segments: &[&str],
+        query: &[(&str, String)],
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, Error> {
+        let deadline = self.deadline.min(tokio::time::Instant::now() + timeout);
+        let reply = ok(tokio::time::timeout_at(
+            deadline,
+            self.forgejo.send_limited::<()>(
+                Method::GET,
+                segments,
+                query,
+                None,
+                &self.authorization,
+                &self.budget,
+                max_bytes,
+            ),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??)?;
         Ok(reply.body)
     }
 
@@ -880,6 +953,7 @@ mod tests {
         let session = Session {
             forgejo: Forgejo::new(base.parse().unwrap()).unwrap(),
             authorization: "token disposable".into(),
+            token_hash: [0; 32],
             viewer: serde_json::from_value(serde_json::json!({"id":1,"login":"t","avatar_url":""}))
                 .unwrap(),
             memo: Memo::default(),
@@ -888,6 +962,7 @@ mod tests {
             render_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_RENDERED_BYTES)),
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
             items: Arc::default(),
+            media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
         };
         let result = session.get::<serde_json::Value>(&["slow"], &[]).await;
         assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
@@ -915,6 +990,7 @@ mod tests {
         let session = Session {
             forgejo: Forgejo::new(base.parse().unwrap()).unwrap(),
             authorization: "token disposable".into(),
+            token_hash: [0; 32],
             viewer: serde_json::from_value(serde_json::json!({"id":1,"login":"t","avatar_url":""}))
                 .unwrap(),
             memo: Memo::default(),
@@ -923,6 +999,7 @@ mod tests {
             render_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_RENDERED_BYTES)),
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
             items: Arc::default(),
+            media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
         };
         let result = session.text(&["big.diff"], &[]).await;
         assert!(matches!(result, Err(Error::TooLarge)), "{result:?}");
@@ -957,6 +1034,7 @@ mod tests {
         let session = Session {
             forgejo: Forgejo::new(base.parse().unwrap()).unwrap(),
             authorization: "token disposable".into(),
+            token_hash: [0; 32],
             viewer: serde_json::from_value(serde_json::json!({"id":1,"login":"t","avatar_url":""}))
                 .unwrap(),
             memo: Memo::default(),
@@ -965,6 +1043,7 @@ mod tests {
             render_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_RENDERED_BYTES)),
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
             items: Arc::default(),
+            media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
         };
         let result = session.text(&["big.diff"], &[]).await;
         assert!(matches!(result, Err(Error::TooLarge)), "{result:?}");
@@ -1277,6 +1356,7 @@ mod tests {
         let session = Session {
             forgejo: Forgejo::new(base.parse().unwrap()).unwrap(),
             authorization: "token disposable".into(),
+            token_hash: [0; 32],
             viewer: serde_json::from_value(serde_json::json!({"id":1,"login":"t","avatar_url":""}))
                 .unwrap(),
             memo: Memo::default(),
@@ -1285,6 +1365,7 @@ mod tests {
             render_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_RENDERED_BYTES)),
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
             items: Arc::default(),
+            media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
         };
         let other = session.clone();
         let (a, b) = tokio::join!(

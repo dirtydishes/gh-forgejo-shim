@@ -5,6 +5,7 @@ pub mod forgejo;
 pub mod graphql;
 pub mod ids;
 pub mod map;
+pub mod media;
 pub mod scopes;
 
 pub mod actions;
