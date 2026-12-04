@@ -175,8 +175,8 @@ fn kind(event: &forgejo::TimelineEvent) -> Option<IssueTimelineItemsItemType> {
 
 /// The issue's events of the kinds `item_types` names, oldest first. Kinds the gateway doesn't
 /// serve, or none named (GitHub reads that as every kind), are an error rather than a timeline
-/// that leaves out what Forgejo recorded. A reference whose source the token can't read is a null
-/// node.
+/// that leaves out what Forgejo recorded. A reference whose source the token can't read, or that
+/// comes past the request's item reads ([`forgejo::Session::item_read`]), is a null node.
 pub(super) async fn issue_timeline_items(
     ctx: &Context<'_>,
     issue: &Issue,
@@ -202,6 +202,27 @@ pub(super) async fn issue_timeline_items(
                 .into(),
         );
     }
+    // GitHub's rule for every connection it pages: name a page size, of at most 100. Each
+    // reference on the page reads its source.
+    let size = window.first.or(window.last);
+    if size.is_none() {
+        return Err(
+            "You must provide a `first` or `last` value to properly paginate the \
+                    `timelineItems` connection."
+                .into(),
+        );
+    }
+    if let Some(over) = [window.first, window.last]
+        .into_iter()
+        .flatten()
+        .find(|n| *n > 100)
+    {
+        return Err(format!(
+            "Requesting {over} records on the `timelineItems` connection exceeds the limit of \
+             100 records."
+        )
+        .into());
+    }
     let session = ctx.data_unchecked::<forgejo::Session>();
     let events: Vec<(Kind, forgejo::TimelineEvent)> = session
         .timeline(&issue.owner, &issue.repo, issue.source.number)
@@ -219,10 +240,13 @@ pub(super) async fn issue_timeline_items(
         window.before,
     )?;
     let page_count = i32::try_from(p.nodes.len()).unwrap_or(i32::MAX);
-    let mut nodes = Vec::with_capacity(p.nodes.len());
-    for (kind, event) in p.nodes {
-        nodes.push(item(session, issue, kind, event).await?);
-    }
+    // Together: the references' source reads share the request's item read slots.
+    let nodes = futures_util::future::try_join_all(
+        p.nodes
+            .into_iter()
+            .map(|(kind, event)| item(session, issue, kind, event)),
+    )
+    .await?;
     Ok(IssueTimelineItemsConnection {
         nodes: Some(nodes),
         total_count: p.total,
@@ -314,6 +338,10 @@ async fn item(
             let (owner, repo) = match &source.repository {
                 Some(repository) => (repository.owner.clone(), repository.name.clone()),
                 None => (issue.owner.clone(), issue.repo.clone()),
+            };
+            // Past the request's item reads, a reference reads as unknown, like an unreadable one.
+            let Some(_slot) = session.item_read().await else {
+                return Ok(None);
             };
             let read = if source.pull_request.is_some() {
                 session

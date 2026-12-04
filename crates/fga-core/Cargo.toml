@@ -16,6 +16,7 @@ url.workspace = true
 sha2.workspace = true
 regex.workspace = true
 tokio.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 yaml-rust2 = { version = "0.13", default-features = false }
 comrak = { version = "0.59.0", default-features = false }
 ammonia = "4.2.5"
