@@ -42,6 +42,10 @@ const MAX_CACHE_ENTRIES: usize = 256;
 /// Non-sliding lifetime of a cached image capability URL (10 minutes).
 pub const MEDIA_TTL: Duration = Duration::from_secs(600);
 
+/// Non-sliding lifetime of a negative cache entry (404, non-image, oversized) so 30-second PR
+/// watch polls do not keep re-fetching uncacheable URLs.
+const NEGATIVE_TTL: Duration = Duration::from_secs(60);
+
 /// Lifetime of the reverse map used to restore original Forgejo URLs when a PR body is edited.
 const REVERSE_TTL: Duration = Duration::from_secs(24 * 3600);
 
@@ -110,10 +114,24 @@ struct CacheEntry {
     expires_at: Instant,
 }
 
+enum UserTargetState {
+    Cached {
+        capability_token: String,
+        cap_token_hash: [u8; 32],
+    },
+    Rejected,
+}
+
 struct UserTargetEntry {
-    capability_token: String,
-    cap_token_hash: [u8; 32],
+    state: UserTargetState,
+    inserted_at: Instant,
     expires_at: Instant,
+}
+
+enum UserLookup {
+    Hit(String),
+    Rejected,
+    Miss,
 }
 
 struct ReverseEntry {
@@ -157,11 +175,12 @@ impl StoreInner {
     fn remove_entry(&mut self, cap_hash: &[u8; 32]) {
         if let Some(removed) = self.by_token_hash.remove(cap_hash) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.media.bytes.len());
-            if self
-                .by_user_target
-                .get(&removed.user_key)
-                .is_some_and(|e| e.cap_token_hash == *cap_hash)
-            {
+            if self.by_user_target.get(&removed.user_key).is_some_and(|e| {
+                matches!(
+                    e.state,
+                    UserTargetState::Cached { cap_token_hash, .. } if cap_token_hash == *cap_hash
+                )
+            }) {
                 self.by_user_target.remove(&removed.user_key);
             }
         }
@@ -284,21 +303,57 @@ impl MediaStore {
         })
     }
 
-    fn get_for_user(
-        &self,
-        user_hash: [u8; 32],
-        target: &MediaTarget,
-        now: Instant,
-    ) -> Option<String> {
+    fn get_for_user(&self, user_hash: [u8; 32], target: &MediaTarget, now: Instant) -> UserLookup {
         let mut inner = self.inner.lock().expect("media store lock");
         inner.purge_expired(now);
         let key = (user_hash, target.clone());
-        let existing = inner.by_user_target.get(&key)?;
-        if now < existing.expires_at && inner.by_token_hash.contains_key(&existing.cap_token_hash) {
-            Some(existing.capability_token.clone())
-        } else {
-            None
+        let Some(existing) = inner.by_user_target.get(&key) else {
+            return UserLookup::Miss;
+        };
+        if now >= existing.expires_at {
+            return UserLookup::Miss;
         }
+        match &existing.state {
+            UserTargetState::Cached {
+                capability_token,
+                cap_token_hash,
+            } if inner.by_token_hash.contains_key(cap_token_hash) => {
+                UserLookup::Hit(capability_token.clone())
+            }
+            UserTargetState::Rejected => UserLookup::Rejected,
+            UserTargetState::Cached { .. } => UserLookup::Miss,
+        }
+    }
+
+    fn insert_rejected(&self, user_hash: [u8; 32], target: MediaTarget, now: Instant) {
+        let mut inner = self.inner.lock().expect("media store lock");
+        inner.purge_expired(now);
+        let max_user_entries = self.max_cache_entries.saturating_mul(2).max(16);
+        let user_key = (user_hash, target);
+        if inner.by_user_target.len() >= max_user_entries
+            && !inner.by_user_target.contains_key(&user_key)
+        {
+            let oldest_rejected = inner
+                .by_user_target
+                .iter()
+                .filter(|(_, e)| matches!(e.state, UserTargetState::Rejected))
+                .min_by_key(|(_, e)| e.inserted_at)
+                .map(|(k, _)| k.clone());
+            if let Some(key) = oldest_rejected {
+                inner.by_user_target.remove(&key);
+            } else {
+                return;
+            }
+        }
+        let ttl = NEGATIVE_TTL.min(self.ttl);
+        inner.by_user_target.insert(
+            user_key,
+            UserTargetEntry {
+                state: UserTargetState::Rejected,
+                inserted_at: now,
+                expires_at: now + ttl,
+            },
+        );
     }
 
     fn insert_for_user(
@@ -321,9 +376,13 @@ impl MediaStore {
         // keep its token so the URL stays stable.
         if let Some(existing) = inner.by_user_target.get(&user_key)
             && now < existing.expires_at
-            && inner.by_token_hash.contains_key(&existing.cap_token_hash)
+            && let UserTargetState::Cached {
+                capability_token,
+                cap_token_hash,
+            } = &existing.state
+            && inner.by_token_hash.contains_key(cap_token_hash)
         {
-            return Some(existing.capability_token.clone());
+            return Some(capability_token.clone());
         }
 
         let token = generate_token()?;
@@ -357,8 +416,11 @@ impl MediaStore {
         inner.by_user_target.insert(
             user_key,
             UserTargetEntry {
-                capability_token: token.clone(),
-                cap_token_hash: cap_hash,
+                state: UserTargetState::Cached {
+                    capability_token: token.clone(),
+                    cap_token_hash: cap_hash,
+                },
+                inserted_at: now,
                 expires_at,
             },
         );
@@ -399,10 +461,17 @@ impl MediaStore {
             if seen_targets.len() > MAX_IMAGES_PER_BODY {
                 break;
             }
-            if let Some(token) = self.get_for_user(user_hash, &span.target, now) {
-                resolved.insert(span.target.clone(), token);
-            } else if session.take_media_fetch() {
-                to_fetch.push((span.target.clone(), span.original_without_fragment.clone()));
+            match self.get_for_user(user_hash, &span.target, now) {
+                UserLookup::Hit(token) => {
+                    resolved.insert(span.target.clone(), token);
+                }
+                UserLookup::Rejected => {}
+                UserLookup::Miss => {
+                    if session.take_media_fetch() {
+                        to_fetch
+                            .push((span.target.clone(), span.original_without_fragment.clone()));
+                    }
+                }
             }
         }
 
@@ -410,9 +479,21 @@ impl MediaStore {
             let max_image_bytes = self.max_image_bytes;
             let fetched = stream::iter(to_fetch.into_iter().map(
                 |(target, original_url)| async move {
-                    let bytes = fetch_target(session, &target, max_image_bytes).await.ok()?;
-                    let content_type = sniff_image(&bytes)?;
-                    Some((target, original_url, content_type, bytes))
+                    let outcome = match fetch_target(session, &target, max_image_bytes).await {
+                        Ok(bytes) => match sniff_image(&bytes) {
+                            Some(content_type) => Ok((original_url, content_type, bytes)),
+                            None => Err(true),
+                        },
+                        Err(
+                            crate::forgejo::Error::NotFound
+                            | crate::forgejo::Error::Forbidden
+                            | crate::forgejo::Error::MissingScope(_)
+                            | crate::forgejo::Error::TooLarge,
+                        ) => Err(true),
+                        // Transient upstream errors (timeout, 5xx) are not negatively cached.
+                        Err(_) => Err(false),
+                    };
+                    (target, outcome)
                 },
             ))
             .buffer_unordered(MEDIA_FETCH_CONCURRENCY)
@@ -420,17 +501,22 @@ impl MediaStore {
             .await;
 
             let inserted_at = Instant::now();
-            for item in fetched.into_iter().flatten() {
-                let (target, original_url, content_type, bytes) = item;
-                if let Some(token) = self.insert_for_user(
-                    user_hash,
-                    target.clone(),
-                    content_type,
-                    bytes,
-                    original_url,
-                    inserted_at,
-                ) {
-                    resolved.insert(target, token);
+            for (target, outcome) in fetched {
+                match outcome {
+                    Ok((original_url, content_type, bytes)) => {
+                        if let Some(token) = self.insert_for_user(
+                            user_hash,
+                            target.clone(),
+                            content_type,
+                            bytes,
+                            original_url,
+                            inserted_at,
+                        ) {
+                            resolved.insert(target, token);
+                        }
+                    }
+                    Err(true) => self.insert_rejected(user_hash, target, inserted_at),
+                    Err(false) => {}
                 }
             }
         }
@@ -1287,14 +1373,14 @@ mod tests {
             )
             .expect("insert a");
         // Same user reuses token; different user does not see it.
-        assert_eq!(
+        assert!(matches!(
             store.get_for_user(user_a, &target, now + Duration::from_secs(10)),
-            Some(tok_a.clone())
-        );
-        assert_eq!(
+            UserLookup::Hit(ref tok) if tok == &tok_a
+        ));
+        assert!(matches!(
             store.get_for_user(user_b, &target, now + Duration::from_secs(10)),
-            None
-        );
+            UserLookup::Miss
+        ));
 
         // Capability lookup succeeds before expiry and fails at/after expiry.
         let hit = store
