@@ -12,7 +12,7 @@
 //! unguessable capability URL under `/api/v3/_fga/media/<token>`. When a PR description is edited
 //! back through the gateway, those URLs are restored to their original Forgejo URLs.
 
-use crate::forgejo::{Session, climbs, is_ref_name};
+use crate::forgejo::{MediaBytesError, Session, climbs, is_ref_name};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use comrak::arena_tree::NodeEdge;
 use comrak::nodes::{AstNode, NodeValue};
@@ -494,14 +494,14 @@ impl MediaStore {
                             Some(content_type) => Ok((original_url, content_type, bytes)),
                             None => Err(true),
                         },
-                        Err(
-                            crate::forgejo::Error::NotFound
-                            | crate::forgejo::Error::Forbidden
-                            | crate::forgejo::Error::MissingScope(_)
-                            | crate::forgejo::Error::TooLarge,
-                        ) => Err(true),
-                        // Transient upstream errors (timeout, 5xx) are not negatively cached.
-                        Err(_) => Err(false),
+                        Err(MediaBytesError::ImageTooLarge | MediaBytesError::Rejected) => {
+                            Err(true)
+                        }
+                        // Transient upstream errors and per-request media budget exhaustion are
+                        // never negatively cached.
+                        Err(MediaBytesError::BudgetExhausted | MediaBytesError::Transient) => {
+                            Err(false)
+                        }
                     };
                     (target, outcome)
                 },
@@ -600,7 +600,7 @@ async fn fetch_target(
     session: &Session,
     target: &MediaTarget,
     max_image_bytes: usize,
-) -> Result<Vec<u8>, crate::forgejo::Error> {
+) -> Result<Vec<u8>, MediaBytesError> {
     let mut segments: Vec<&str> = Vec::with_capacity(4 + target.path.len());
     segments.push("repos");
     segments.push(&target.owner);
@@ -611,7 +611,7 @@ async fn fetch_target(
     }
     let query: Vec<(&str, String)> = target.rev.iter().map(|rev| ("ref", rev.clone())).collect();
     session
-        .bytes_limited(&segments, &query, max_image_bytes, MEDIA_FETCH_TIMEOUT)
+        .media_bytes(&segments, &query, max_image_bytes, MEDIA_FETCH_TIMEOUT)
         .await
 }
 
