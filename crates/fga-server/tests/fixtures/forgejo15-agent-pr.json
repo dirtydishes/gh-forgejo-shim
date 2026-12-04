@@ -1,5 +1,5 @@
 {
- "about": "Forgejo 15.0 replies for a demo PR with three commits across four files and an inline review comment on src/cli/commands.ts line 45, and the GraphQL gh 2.103.3 sends for `pr view --json ...files`.",
+ "about": "Forgejo 15.0 replies for a demo PR with three commits across four files and an inline review comment on src/cli/commands.ts line 45, and the GraphQL gh 2.103.3 sends for `pr view --json ...files`. One reply is written by hand: `null` for comment 5's reactions, Forgejo's answer for none.",
  "base": "d1af82ca1f38838d9316683eab5811e751b3474a",
  "gh_requests": {
   "pr view 1 --json number,title,url,body,reviews,comments,files": {

@@ -3,11 +3,18 @@
 //! decodes each answer strictly and fails the whole view on any error, so every document must
 //! validate and every field it reads must hold Forgejo's value.
 use axum::{
-    Json, Router, extract::Request, http::StatusCode, response::IntoResponse, routing::get,
+    Json, Router,
+    extract::{Query, Request},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::get,
 };
 use fga_core::{forgejo::Forgejo, ids::node_id};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 const DOCUMENTS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -129,16 +136,27 @@ fn forge(missed: Arc<Mutex<Vec<String>>>) -> Router {
                 ]))
             }),
         )
+        // Forgejo clamps each page to its `MAX_RESPONSE_ITEMS`, here 2, and sends no `Link`.
+        .route(
+            "/api/v1/settings/api",
+            get(|| async { Json(json!({"max_response_items":2})) }),
+        )
         .route(
             "/api/v1/repos/o/r/issues/7/reactions",
-            get(|| async {
-                Json(json!([
-                    {"user":user(2, "helper"),"content":"+1","created_at":CREATED},
-                    {"user":user(1, "viewer"),"content":"+1","created_at":CREATED},
-                    {"user":user(2, "helper"),"content":"heart","created_at":CREATED},
+            get(|Query(paging): Query<HashMap<String, String>>| async move {
+                let reactions = [
+                    json!({"user":user(2, "helper"),"content":"+1","created_at":CREATED}),
+                    json!({"user":user(1, "viewer"),"content":"+1","created_at":CREATED}),
+                    json!({"user":user(2, "helper"),"content":"heart","created_at":CREATED}),
                     // A reaction the forge's admin allowed that GitHub has no content for.
-                    {"user":user(2, "helper"),"content":"tada","created_at":CREATED},
-                ]))
+                    json!({"user":user(2, "helper"),"content":"tada","created_at":CREATED}),
+                ];
+                let page: usize = paging["page"].parse().unwrap();
+                let limit = paging["limit"].parse::<usize>().unwrap().min(2);
+                let start = (page - 1) * limit;
+                Json(Value::Array(
+                    reactions.iter().skip(start).take(limit).cloned().collect(),
+                ))
             }),
         )
         .route(
@@ -157,6 +175,7 @@ fn forge(missed: Arc<Mutex<Vec<String>>>) -> Router {
             get(move || async move { Json(timeline) }),
         )
         .route("/api/v1/repos/o/r/pulls/9", get(|| async { Json(pull(9)) }))
+        .merge(more_issues())
         .fallback(move |request: Request| {
             let missed = missed.clone();
             async move {
@@ -166,7 +185,80 @@ fn forge(missed: Arc<Mutex<Vec<String>>>) -> Router {
         })
 }
 
+/// The forge's other issues: 12, by `helper`, with 300 comments and no reactions; 13, referenced
+/// by an open PR, a closed unmerged one and one the token can't read, each saying it closes 13;
+/// and issue 1 of `o/w`, by `helper`, in a repository the viewer may write to.
+fn more_issues() -> Router {
+    let comments: Vec<Value> = (0..300)
+        .map(|n| {
+            json!({"id":1000 + n,"user":user(2, "helper"),"body":format!("comment {n}"),
+                "created_at":CREATED,
+                "html_url":format!("https://forge.test/o/r/issues/12#issuecomment-{}", 1000 + n)})
+        })
+        .collect();
+    let mut closed = pull(10);
+    closed["state"] = json!("closed");
+    let mut closed_reference = reference(2, "pull_ref", "closes", 10, true);
+    closed_reference["ref_issue"]["state"] = json!("closed");
+    Router::new()
+        .route(
+            "/api/v1/repos/o/r/issues/12",
+            get(|| async { Json(issue(12, "Slow start", "open", "helper")) }),
+        )
+        .route(
+            "/api/v1/repos/o/r/issues/12/comments",
+            get(move || async move { Json(Value::Array(comments)) }),
+        )
+        .route(
+            "/api/v1/repos/o/r/issues/12/reactions",
+            get(|| async { Json(Value::Null) }),
+        )
+        .route(
+            "/api/v1/repos/o/r/issues/comments/{id}/reactions",
+            get(|| async { Json(json!([])) }),
+        )
+        .route(
+            "/api/v1/repos/o/r/issues/13",
+            get(|| async { Json(issue(13, "Crash on exit", "open", "helper")) }),
+        )
+        .route(
+            "/api/v1/repos/o/r/issues/13/timeline",
+            get(move || async move {
+                Json(json!([
+                    reference(1, "pull_ref", "closes", 9, true),
+                    closed_reference,
+                    reference(3, "pull_ref", "closes", 11, true),
+                ]))
+            }),
+        )
+        .route(
+            "/api/v1/repos/o/r/pulls/10",
+            get(move || async move { Json(closed) }),
+        )
+        .route(
+            "/api/v1/repos/o/w",
+            get(|| async {
+                Json(
+                    json!({"id":2,"name":"w","full_name":"o/w","owner":user(9, "o"),"private":false,
+                    "html_url":"https://forge.test/o/w","default_branch":"main","fork":false,
+                    "archived":false,"permissions":{"admin":false,"push":true,"pull":true}}),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/repos/o/w/issues/1",
+            get(|| async { Json(issue(1, "Typo", "open", "helper")) }),
+        )
+}
+
 async fn read(name: &str, variables: Value) -> Value {
+    let response = respond(&document(name), variables).await;
+    assert!(response.errors.is_empty(), "{name}: {:?}", response.errors);
+    serde_json::to_value(response.data).unwrap()
+}
+
+/// The response to `query` against the forge, errors and all.
+async fn respond(query: &str, variables: Value) -> async_graphql::Response {
     let missed = Arc::new(Mutex::new(Vec::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -179,19 +271,19 @@ async fn read(name: &str, variables: Value) -> Value {
         .unwrap();
     let response = fga_core::graphql::schema()
         .execute(
-            async_graphql::Request::new(document(name))
+            async_graphql::Request::new(query)
                 .variables(async_graphql::Variables::from_json(variables))
                 .data(session),
         )
         .await;
     server.abort();
+    let missed = missed.lock().unwrap();
+    // Issue 13's third reference is a PR the token can't read; nothing else may miss.
     assert!(
-        response.errors.is_empty(),
-        "{name}: {:?}; missed {:?}",
-        response.errors,
-        missed.lock().unwrap()
+        missed.iter().all(|uri| uri == "/api/v1/repos/o/r/pulls/11"),
+        "missed {missed:?}"
     );
-    serde_json::to_value(response.data).unwrap()
+    response
 }
 
 fn issue_seven(extra: Value) -> Value {
@@ -386,4 +478,87 @@ async fn a_link_reads_its_issue_title() {
 fn base64(text: &str) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(text)
+}
+
+/// Runs a document of the test's own, which must answer without errors.
+async fn run(query: &str) -> Value {
+    let response = respond(query, json!({})).await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    serde_json::to_value(response.data).unwrap()
+}
+
+#[tokio::test]
+async fn the_viewer_may_change_an_issue_they_wrote_or_a_repository_they_write_to() {
+    const FLAGS: &str = "viewerCanUpdate viewerCanClose viewerCanReopen";
+    let data = run(&format!(
+        r#"{{reader:repository(owner:"o",name:"r"){{issue(number:12){{{FLAGS}}}}}
+            writer:repository(owner:"o",name:"w"){{issue(number:1){{{FLAGS}}}}}}}"#
+    ))
+    .await;
+    let flags = |value: bool| json!({"viewerCanUpdate":value,"viewerCanClose":value,"viewerCanReopen":value});
+    // Someone else's issue, in a repository the viewer only reads.
+    assert_eq!(data["reader"]["issue"], flags(false));
+    // Someone else's issue, in a repository the viewer writes to.
+    assert_eq!(data["writer"]["issue"], flags(true));
+}
+
+#[tokio::test]
+async fn closed_pull_requests_close_an_issue_only_when_asked_for() {
+    let data = run(r#"{repository(owner:"o",name:"r"){issue(number:13){
+        open:closedByPullRequestsReferences(first:10){nodes{number}}
+        all:closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{number}}
+        timelineItems(last:10,itemTypes:[CROSS_REFERENCED_EVENT]){
+            nodes{...on CrossReferencedEvent{willCloseTarget source{...on PullRequest{number state}}}}}}}}"#)
+    .await;
+    let issue = &data["repository"]["issue"];
+    // PR 11, which the token can't read, is left out of both.
+    assert_eq!(issue["open"]["nodes"], json!([{"number":9}]));
+    assert_eq!(issue["all"]["nodes"], json!([{"number":9},{"number":10}]));
+    // On the timeline it is a null node, which T3 Code skips.
+    assert_eq!(
+        issue["timelineItems"]["nodes"],
+        json!([
+            {"willCloseTarget":true,"source":{"number":9,"state":"OPEN"}},
+            {"willCloseTarget":true,"source":{"number":10,"state":"CLOSED"}},
+            null,
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_timeline_page_names_its_size_of_at_most_100() {
+    for window in ["", "first:101", "last:101", "first:10,last:101"] {
+        let separator = if window.is_empty() { "" } else { "," };
+        let query = format!(
+            r#"{{repository(owner:"o",name:"r"){{issue(number:13){{
+                timelineItems({window}{separator}itemTypes:[CLOSED_EVENT]){{totalCount}}}}}}}}"#
+        );
+        let response = respond(&query, json!({})).await;
+        assert_eq!(response.errors.len(), 1, "{window}: {:?}", response.errors);
+    }
+    let data = run(r#"{repository(owner:"o",name:"r"){issue(number:13){
+        timelineItems(first:100,itemTypes:[CROSS_REFERENCED_EVENT]){totalCount}}}}"#)
+    .await;
+    assert_eq!(
+        data["repository"]["issue"]["timelineItems"]["totalCount"],
+        3
+    );
+}
+
+/// One request reads at most `MAX_REQUEST_ITEM_READS` reaction lists; past them, the reactions
+/// are unknown (null), never an empty list that says there are none.
+#[tokio::test]
+async fn reactions_past_the_requests_allowance_read_as_unknown() {
+    let data = run(r#"{repository(owner:"o",name:"r"){issue(number:12){
+        reactionGroups{content}
+        comments{nodes{reactionGroups{content}}}}}}"#)
+    .await;
+    let issue = &data["repository"]["issue"];
+    let comments = issue["comments"]["nodes"].as_array().unwrap();
+    assert_eq!(comments.len(), 300);
+    let read = std::iter::once(&issue["reactionGroups"])
+        .chain(comments.iter().map(|comment| &comment["reactionGroups"]))
+        .filter(|groups| !groups.is_null())
+        .count();
+    assert_eq!(read, fga_core::forgejo::MAX_REQUEST_ITEM_READS);
 }
