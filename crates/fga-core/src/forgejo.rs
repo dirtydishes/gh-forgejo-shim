@@ -108,6 +108,8 @@ pub struct Session {
     items: Arc<ItemReads>,
     /// Uncached media fetches this request may still ask Forgejo for ([`MAX_REQUEST_MEDIA_FETCHES`]).
     media_fetches: Arc<AtomicUsize>,
+    /// Markdown bytes this request may still parse for PR media rewriting.
+    media_parse_budget: Arc<AtomicUsize>,
 }
 
 /// Reads one request may make once for each item of a list: a comment's reactions, an issue's
@@ -151,6 +153,8 @@ const MAX_REQUEST_RENDERED_BYTES: usize = 1024 * 1024;
 pub const MAX_REQUEST_COMMIT_COUNTS: usize = 4;
 /// Distinct uncached images one request may fetch from Forgejo for server-mode PR descriptions.
 pub const MAX_REQUEST_MEDIA_FETCHES: usize = 16;
+/// Total Markdown bytes one request may parse when scanning for Forgejo-hosted PR images.
+const MAX_REQUEST_MEDIA_PARSE_BYTES: usize = 256 * 1024;
 
 /// Map Forgejo's error statuses onto the gateway's errors; success passes through.
 fn ok(reply: Reply) -> Result<Reply, Error> {
@@ -338,6 +342,7 @@ impl Forgejo {
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
             items: Arc::default(),
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
+            media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
         })
     }
 
@@ -498,6 +503,15 @@ impl Session {
         self.media_fetches
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    /// Charges `bytes` against this request's Markdown parse budget for media rewriting.
+    pub(crate) fn take_media_parse_bytes(&self, bytes: usize) -> bool {
+        self.media_parse_budget
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes)
             })
             .is_ok()
     }
@@ -963,6 +977,7 @@ mod tests {
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
             items: Arc::default(),
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
+            media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
         };
         let result = session.get::<serde_json::Value>(&["slow"], &[]).await;
         assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
@@ -1000,6 +1015,7 @@ mod tests {
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
             items: Arc::default(),
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
+            media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
         };
         let result = session.text(&["big.diff"], &[]).await;
         assert!(matches!(result, Err(Error::TooLarge)), "{result:?}");
@@ -1044,6 +1060,7 @@ mod tests {
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
             items: Arc::default(),
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
+            media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
         };
         let result = session.text(&["big.diff"], &[]).await;
         assert!(matches!(result, Err(Error::TooLarge)), "{result:?}");
@@ -1366,6 +1383,7 @@ mod tests {
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
             items: Arc::default(),
             media_fetches: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_FETCHES)),
+            media_parse_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_MEDIA_PARSE_BYTES)),
         };
         let other = session.clone();
         let (a, b) = tokio::join!(

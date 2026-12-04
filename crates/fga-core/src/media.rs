@@ -14,6 +14,7 @@
 
 use crate::forgejo::{Session, climbs, is_ref_name};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use comrak::arena_tree::NodeEdge;
 use comrak::nodes::{AstNode, NodeValue};
 use comrak::{Arena, Options, parse_document};
 use futures_util::stream::{self, StreamExt};
@@ -55,8 +56,16 @@ const MAX_REVERSE_ENTRIES: usize = 4096;
 /// Most distinct images rewritten in a single Markdown body.
 const MAX_IMAGES_PER_BODY: usize = 16;
 
-/// Largest Markdown body parsed for image rewriting (256 KiB; GitHub caps bodies at 64 KiB).
-const MAX_REWRITE_BODY_BYTES: usize = 256 * 1024;
+/// Largest Markdown body parsed for image rewriting (64 KiB, matching GitHub's body cap and
+/// `map::markdown::MAX_RENDERED_BYTES`).
+const MAX_REWRITE_BODY_BYTES: usize = 64 * 1024;
+
+/// Sparse-table cell ceiling matching `map::markdown`: past this many possible cells, tables are
+/// disabled before comrak parses so a tiny body cannot explode the arena.
+const MAX_TABLE_CELLS: usize = 20_000;
+
+/// Maximum AST depth walked when scanning for images; deeper subtrees are skipped iteratively.
+const MAX_DEPTH: usize = 64;
 
 /// Concurrent upstream image fetches per body.
 const MEDIA_FETCH_CONCURRENCY: usize = 4;
@@ -440,6 +449,7 @@ impl MediaStore {
         if body.is_empty()
             || body.len() > MAX_REWRITE_BODY_BYTES
             || (!body.contains("![") && !contains_ascii_ci(body.as_bytes(), b"<img"))
+            || !session.take_media_parse_bytes(body.len())
         {
             return body.to_owned();
         }
@@ -716,13 +726,25 @@ fn apply_edits(body: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     out
 }
 
+/// At most how many cells the body's tables could hold, filled-out rows included.
+fn table_cells_bound(body: &str) -> usize {
+    let lines = body.lines().count();
+    let widest = body
+        .lines()
+        .map(|line| line.matches('|').count())
+        .max()
+        .unwrap_or(0);
+    (widest + 1).saturating_mul(lines)
+}
+
 /// Parses `body` as GFM and collects exact byte spans of Forgejo-hosted image URLs in inline
 /// Markdown images (`![alt](url)`) and raw HTML `<img>` tags, skipping code blocks, inline code,
-/// plain links and alt text.
+/// plain links and alt text. Uses an iterative traversal bounded by [`MAX_DEPTH`] and disables
+/// tables past [`MAX_TABLE_CELLS`] so hostile Markdown cannot OOM or overflow the stack.
 fn extract_image_spans(body: &str, public_url: &Url) -> Vec<ImageSpan> {
     let mut options = Options::default();
     options.extension.strikethrough = true;
-    options.extension.table = true;
+    options.extension.table = table_cells_bound(body) <= MAX_TABLE_CELLS;
     options.extension.autolink = true;
     options.extension.tasklist = true;
     options.render.r#unsafe = true;
@@ -731,7 +753,46 @@ fn extract_image_spans(body: &str, public_url: &Url) -> Vec<ImageSpan> {
     let root = parse_document(&arena, body, &options);
     let lines = line_starts(body);
     let mut spans = Vec::new();
-    walk_ast(root, body, &lines, public_url, &mut spans);
+    let mut depth = 0usize;
+    for edge in root.traverse() {
+        match edge {
+            NodeEdge::Start(node) => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    continue;
+                }
+                match &node.data.borrow().value {
+                    NodeValue::Image(link) => {
+                        if let Some(node_range) = node_byte_range(node, body, &lines)
+                            && let Some(dest_range) = inline_image_dest_range(body, node_range)
+                        {
+                            let raw_dest = &body[dest_range.clone()];
+                            let decoded_url = &link.url;
+                            if let Some((target, original_without_fragment, fragment)) =
+                                parse_forge_media_url(decoded_url, raw_dest, public_url)
+                            {
+                                spans.push(ImageSpan {
+                                    range: dest_range,
+                                    target,
+                                    original_without_fragment,
+                                    fragment,
+                                });
+                            }
+                        }
+                    }
+                    NodeValue::HtmlInline(_) | NodeValue::HtmlBlock(_) => {
+                        if let Some(node_range) = node_byte_range(node, body, &lines) {
+                            extract_html_img_spans(body, node_range, public_url, &mut spans);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            NodeEdge::End(_) => {
+                depth = depth.saturating_sub(1);
+            }
+        }
+    }
     spans
 }
 
@@ -772,44 +833,6 @@ fn node_byte_range(node: &AstNode<'_>, body: &str, lines: &[usize]) -> Option<Ra
         end += 1;
     }
     (start < end && end <= end_line_end && body.is_char_boundary(end)).then_some(start..end)
-}
-
-fn walk_ast<'a>(
-    node: &'a AstNode<'a>,
-    body: &str,
-    lines: &[usize],
-    public_url: &Url,
-    spans: &mut Vec<ImageSpan>,
-) {
-    match &node.data.borrow().value {
-        NodeValue::Image(link) => {
-            if let Some(node_range) = node_byte_range(node, body, lines)
-                && let Some(dest_range) = inline_image_dest_range(body, node_range)
-            {
-                let raw_dest = &body[dest_range.clone()];
-                let decoded_url = &link.url;
-                if let Some((target, original_without_fragment, fragment)) =
-                    parse_forge_media_url(decoded_url, raw_dest, public_url)
-                {
-                    spans.push(ImageSpan {
-                        range: dest_range,
-                        target,
-                        original_without_fragment,
-                        fragment,
-                    });
-                }
-            }
-        }
-        NodeValue::HtmlInline(_) | NodeValue::HtmlBlock(_) => {
-            if let Some(node_range) = node_byte_range(node, body, lines) {
-                extract_html_img_spans(body, node_range, public_url, spans);
-            }
-        }
-        _ => {}
-    }
-    for child in node.children() {
-        walk_ast(child, body, lines, public_url, spans);
-    }
 }
 
 /// Finds the exact byte range of the URL destination inside an inline Markdown image
@@ -1443,5 +1466,29 @@ mod tests {
                 .lookup_at(&t2, now + Duration::from_secs(72))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn hostile_sparse_tables_and_deep_nesting_do_not_oom_or_overflow_stack() {
+        let base = public();
+        // ~25M-cell sparse table attack (~30 KiB body): tables are disabled before parsing.
+        let sparse = format!(
+            "![a](https://forge.test/o/r/raw/branch/main/a.png)\n{}\n{}|\n{}",
+            "|".repeat(5000),
+            "|-".repeat(4999),
+            "x\n".repeat(5000)
+        );
+        let spans = extract_image_spans(&sparse, &base);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].target.path, vec!["a.png"]);
+
+        // Deeply nested blockquotes: iterative traversal caps at MAX_DEPTH without stack overflow.
+        let deep = format!(
+            "![top](https://forge.test/o/r/raw/branch/main/top.png)\n\n{} ![deep](https://forge.test/o/r/raw/branch/main/deep.png)",
+            ">".repeat(20_000)
+        );
+        let spans = extract_image_spans(&deep, &base);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].target.path, vec!["top.png"]);
     }
 }
