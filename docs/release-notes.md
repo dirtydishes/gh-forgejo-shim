@@ -1,3 +1,23 @@
+# gh-forgejo-shim v0.7.1
+
+Upgrade the gateway (the wrapper has no CLI changes, and both ship as 0.7.1). The gateway image is
+`ghcr.io/dirtydishes/fga-server:0.7.1`.
+
+- **T3 Code's issue view opens Forgejo issues.** The gateway now serves the GraphQL fields T3 Code's
+  issue view reads: issue and comment reactions (`Reactable` / `reactionGroups`), `viewerCanUpdate`,
+  `viewerCanClose`, `viewerCanReopen`, `closedByPullRequestsReferences(includeClosedPrs:)`, and
+  `Issue.timelineItems` (close, reopen, label, assign, rename and cross-reference events). Per-item
+  reaction and reference reads stay within a 250-read per-request allowance, eight at a time. Writes
+  from the issue view remain for later releases (#392).
+
+- **Comment reactions in `gh pr view --comments` and `gh issue view --comments`.**
+  `IssueComment.reactionGroups` now reads Forgejo's reactions instead of returning empty groups
+  (#392).
+
+- **Cargo dependency patch updates:** `regex`, `toml`, `toml_edit`, `yaml-rust2` and `axum-server`.
+
+The v0.7.0 notes follow.
+
 # gh-forgejo-shim v0.7.0
 
 Upgrade both the wrapper and the gateway. The gateway image is `ghcr.io/dirtydishes/fga-server:0.7.0`.
