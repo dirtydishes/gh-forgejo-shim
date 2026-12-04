@@ -103,6 +103,30 @@ pub struct Session {
     render_budget: Arc<AtomicUsize>,
     /// Commit counts this request may still ask Forgejo for ([`MAX_REQUEST_COMMIT_COUNTS`]).
     counts: Arc<AtomicUsize>,
+    /// Reads made once for each item of a list ([`Session::item_read`]).
+    items: Arc<ItemReads>,
+}
+
+/// Reads one request may make once for each item of a list: a comment's reactions, an issue's
+/// reaction pages, the issue or pull request a timeline reference came from. A list can be long
+/// and a document can alias it many times, so the request gets an allowance and a few at a time;
+/// past the allowance those fields read as unknown. T3 Code's issue view needs about 200: the
+/// issue's reactions, its last 100 comments' reactions and up to 100 references.
+pub const MAX_REQUEST_ITEM_READS: usize = 250;
+/// How many of those reads one request runs at once.
+const ITEM_READ_SLOTS: usize = 8;
+
+struct ItemReads {
+    left: AtomicUsize,
+    slots: tokio::sync::Semaphore,
+}
+impl Default for ItemReads {
+    fn default() -> Self {
+        Self {
+            left: AtomicUsize::new(MAX_REQUEST_ITEM_READS),
+            slots: tokio::sync::Semaphore::new(ITEM_READ_SLOTS),
+        }
+    }
 }
 
 /// Paged reads ask Forgejo for this many items per page.
@@ -306,6 +330,7 @@ impl Forgejo {
             budget,
             render_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_RENDERED_BYTES)),
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
+            items: Arc::default(),
         })
     }
 
@@ -438,6 +463,46 @@ impl Session {
                 left.checked_sub(1)
             })
             .is_ok()
+    }
+
+    /// Takes one of this request's item reads and waits for a slot to run it in; `None` once the
+    /// reads are spent ([`MAX_REQUEST_ITEM_READS`]). Hold the permit for the read.
+    pub(crate) async fn item_read(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.items
+            .left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .ok()?;
+        self.items.slots.acquire().await.ok()
+    }
+
+    /// One memoized GET made for an item of a list, within [`Session::item_read`]'s allowance:
+    /// `None` once it's spent. A read the allowance turned away stays turned away for the request.
+    pub(crate) async fn item_page<T: DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        query: &[(&str, String)],
+    ) -> Result<Option<(T, Option<bool>)>, Error> {
+        // Forgejo never answers a list with `false`, so it marks a read the allowance refused.
+        const SPENT: serde_json::Value = serde_json::Value::Bool(false);
+        let key =
+            serde_json::to_string(&("item", segments, query)).expect("request key serializes");
+        let (body, next) = self
+            .memoize(key, || async {
+                let Some(_slot) = self.item_read().await else {
+                    return Ok((SPENT, None));
+                };
+                self.fetch(segments, query).await
+            })
+            .await?;
+        if body == SPENT {
+            return Ok(None);
+        }
+        Ok(Some((
+            serde_json::from_value(body).map_err(|_| Error::Upstream)?,
+            next,
+        )))
     }
 
     /// Drop every memoized read; writes call this so later reads see their effect.
@@ -822,6 +887,7 @@ mod tests {
             budget: Arc::new(AtomicUsize::new(MAX_REQUEST_BYTES)),
             render_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_RENDERED_BYTES)),
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
+            items: Arc::default(),
         };
         let result = session.get::<serde_json::Value>(&["slow"], &[]).await;
         assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
@@ -856,6 +922,7 @@ mod tests {
             budget: Arc::new(AtomicUsize::new(MAX_REQUEST_BYTES)),
             render_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_RENDERED_BYTES)),
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
+            items: Arc::default(),
         };
         let result = session.text(&["big.diff"], &[]).await;
         assert!(matches!(result, Err(Error::TooLarge)), "{result:?}");
@@ -897,6 +964,7 @@ mod tests {
             budget: Arc::new(AtomicUsize::new(MAX_REQUEST_BYTES)),
             render_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_RENDERED_BYTES)),
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
+            items: Arc::default(),
         };
         let result = session.text(&["big.diff"], &[]).await;
         assert!(matches!(result, Err(Error::TooLarge)), "{result:?}");
@@ -1216,6 +1284,7 @@ mod tests {
             budget: Arc::new(AtomicUsize::new(20)),
             render_budget: Arc::new(AtomicUsize::new(MAX_REQUEST_RENDERED_BYTES)),
             counts: Arc::new(AtomicUsize::new(MAX_REQUEST_COMMIT_COUNTS)),
+            items: Arc::default(),
         };
         let other = session.clone();
         let (a, b) = tokio::join!(

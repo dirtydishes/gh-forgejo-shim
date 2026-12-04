@@ -525,7 +525,8 @@ impl IssueComment {
     async fn minimized_reason(&self) -> Option<String> {
         None
     }
-    /// Read for each comment: Forgejo's comment lists carry no reactions.
+    /// Read for each comment, within the request's item reads: Forgejo's comment lists carry no
+    /// reactions.
     pub(super) async fn reaction_groups(
         &self,
         ctx: &Context<'_>,
@@ -535,7 +536,8 @@ impl IssueComment {
             .comment_reactions(&self.owner, &self.repo, self.source.id)
             .await
             .map_err(error)?;
-        Ok(Some(reaction_groups(reactions, &self.viewer)))
+        // Null once the request has spent its item reads: unknown, not none.
+        Ok(reactions.map(|reactions| reaction_groups(reactions, &self.viewer)))
     }
     /// A comment on a pull request links under its GitHub-style URL.
     async fn url(&self) -> Uri {

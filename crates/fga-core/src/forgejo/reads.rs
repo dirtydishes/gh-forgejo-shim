@@ -85,14 +85,15 @@ impl Session {
             .collect())
     }
 
-    /// Everyone's reactions to an issue, oldest first. Forgejo pages them and answers `null` for
-    /// none.
+    /// Everyone's reactions to an issue, oldest first, or `None` once the request has spent its
+    /// item reads ([`Session::item_read`]), one for each page. Forgejo pages them, clamping each
+    /// page to its `MAX_RESPONSE_ITEMS`, sends no `Link` header, and answers `null` for none.
     pub async fn issue_reactions(
         &self,
         owner: &str,
         repo: &str,
         number: i32,
-    ) -> Result<Vec<Reaction>, Error> {
+    ) -> Result<Option<Vec<Reaction>>, Error> {
         let segments = [
             "repos",
             owner,
@@ -101,42 +102,47 @@ impl Session {
             &number.to_string(),
             "reactions",
         ];
+        let size = self.page_size().await?;
         let mut reactions = Vec::new();
         for page in 1..=MAX_PAGES {
-            let query = [("limit", PAGE_SIZE.to_string()), ("page", page.to_string())];
-            let (batch, next): (Option<Vec<Reaction>>, _) = self.page(&segments, &query).await?;
+            let query = [("limit", size.to_string()), ("page", page.to_string())];
+            let Some((batch, next)) = self
+                .item_page::<Option<Vec<Reaction>>>(&segments, &query)
+                .await?
+            else {
+                return Ok(None);
+            };
             let batch = batch.unwrap_or_default();
             let count = batch.len();
             reactions.extend(batch);
-            if !next.unwrap_or(count >= PAGE_SIZE) {
-                return Ok(reactions);
+            if !next.unwrap_or(count >= size) {
+                return Ok(Some(reactions));
             }
         }
         Err(Error::Upstream)
     }
 
-    /// Everyone's reactions to a comment, which Forgejo sends unpaged, and `null` for none.
+    /// Everyone's reactions to a comment, which Forgejo sends unpaged, and `null` for none; `None`
+    /// once the request has spent its item reads.
     pub async fn comment_reactions(
         &self,
         owner: &str,
         repo: &str,
         comment: i64,
-    ) -> Result<Vec<Reaction>, Error> {
-        let reactions: Option<Vec<Reaction>> = self
-            .get(
-                &[
-                    "repos",
-                    owner,
-                    repo,
-                    "issues",
-                    "comments",
-                    &comment.to_string(),
-                    "reactions",
-                ],
-                &[],
-            )
-            .await?;
-        Ok(reactions.unwrap_or_default())
+    ) -> Result<Option<Vec<Reaction>>, Error> {
+        let segments = [
+            "repos",
+            owner,
+            repo,
+            "issues",
+            "comments",
+            &comment.to_string(),
+            "reactions",
+        ];
+        Ok(self
+            .item_page::<Option<Vec<Reaction>>>(&segments, &[])
+            .await?
+            .map(|(reactions, _)| reactions.unwrap_or_default()))
     }
 
     pub async fn auto_merge_event(
