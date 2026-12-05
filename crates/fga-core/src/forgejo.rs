@@ -891,13 +891,7 @@ impl Session {
         let Some(summary) = self.branch_summary(owner, repo, branch).await? else {
             return Ok(None);
         };
-        Ok(summary.protected.then(|| Protection {
-            enable_status_check: summary.enable_status_check,
-            status_check_contexts: summary.status_check_contexts,
-            required_approvals: summary.required_approvals,
-            partial: true,
-            ..Protection::default()
-        }))
+        Ok(summary.protection())
     }
 
     /// The branch's summary for the caller, or `None` if it doesn't exist. The route's `*` takes the
