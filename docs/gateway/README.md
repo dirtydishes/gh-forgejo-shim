@@ -78,8 +78,11 @@ for classic projects, which Forgejo lacks. Its mutations cover `gh pr create`, `
 non-interactive `gh issue create` with a title and body ([DESIGN.md](DESIGN.md) lists the flags it
 refuses).
 `search` supports the repo-scoped author and review-request queries from `pr status`. Unsupported
-search qualifiers return an error. A pull request search that filters only by repository, state,
-head, base, author or review request reads Forgejo's pull list alone, so it works with a token that
+search qualifiers return an error. `merged:` takes GitHub's date ranges (`>=2026-11-01`,
+`2026-11-01..2026-11-30` and the like, in UTC unless a time names an offset); Forgejo can't filter
+by merge time, so the gateway lists closed pull requests and keeps those merged in the range. A pull
+request search that filters only by repository, state, head, base, author, merge time or review
+request reads Forgejo's pull list alone, so it works with a token that
 has no issue scope, such as ChatGPT's `pr list --head … --author @me`. Labels, keywords, assignee
 and other orders read the issue list, which Forgejo serves under issue scope. A token without it
 still reads a pull request: its conversation `comments` read as none, and `autoMergeRequest` as null

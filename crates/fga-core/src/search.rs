@@ -1,5 +1,6 @@
 //! The repo-scoped subset of GitHub search emitted by gh. Reject everything else.
 use crate::forgejo;
+use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -67,6 +68,100 @@ pub struct Search {
     pub base: Option<String>,
     pub reviewer: Option<String>,
     pub title_only: bool,
+    /// `merged:`; Forgejo's pull list has no merge-time filter, so the gateway applies it.
+    pub merged: Option<Range>,
+}
+/// A span of time from GitHub's date qualifiers, half open: `since` counts, `before` doesn't.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Range {
+    pub since: Option<OffsetDateTime>,
+    pub before: Option<OffsetDateTime>,
+}
+impl Range {
+    /// GitHub's forms: `D`, `>D`, `>=D`, `<D`, `<=D`, `D..D`, `D..*` and `*..D`, where `D` is a
+    /// day (`2026-11-01`, UTC) or a time (`2026-11-01T09:30:00`, UTC unless it names an offset).
+    /// A day covers all of it and a time its whole second, so `<=2026-11-01` takes in that day.
+    fn parse(value: &str) -> Result<Self, String> {
+        let invalid = || format!("invalid date qualifier: {value}");
+        let span = |text: &str| moment(text).ok_or_else(invalid);
+        let (since, before) = if let Some((from, to)) = value.split_once("..") {
+            let since = if from == "*" {
+                None
+            } else {
+                Some(span(from)?.0)
+            };
+            let before = if to == "*" { None } else { Some(span(to)?.1) };
+            if since.is_none() && before.is_none() {
+                return Err(invalid());
+            }
+            (since, before)
+        } else if let Some(text) = value.strip_prefix(">=") {
+            (Some(span(text)?.0), None)
+        } else if let Some(text) = value.strip_prefix('>') {
+            (Some(span(text)?.1), None)
+        } else if let Some(text) = value.strip_prefix("<=") {
+            (None, Some(span(text)?.1))
+        } else if let Some(text) = value.strip_prefix('<') {
+            (None, Some(span(text)?.0))
+        } else {
+            let (start, end) = span(value)?;
+            (Some(start), Some(end))
+        };
+        Ok(Self { since, before })
+    }
+
+    /// Both ranges at once, as GitHub joins repeated qualifiers: `merged:>=A merged:<B`.
+    fn and(self, other: Self) -> Self {
+        Self {
+            since: self.since.max(other.since),
+            before: match (self.before, other.before) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+
+    /// Whether a Forgejo timestamp falls in the range. A missing or unreadable one never does.
+    pub fn contains(&self, at: Option<&str>) -> bool {
+        at.and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
+            .is_some_and(|at| {
+                self.since.is_none_or(|since| at >= since)
+                    && self.before.is_none_or(|before| at < before)
+            })
+    }
+}
+/// The span a GitHub date names: a whole UTC day, or the second a time names.
+fn moment(text: &str) -> Option<(OffsetDateTime, OffsetDateTime)> {
+    let (date, time) = match text.split_once('T') {
+        Some((date, time)) => (date, Some(time)),
+        None => (text, None),
+    };
+    // Rfc3339 checks the calendar; the fixed shape keeps out forms it would also accept.
+    let shape = date.len() == 10
+        && date.char_indices().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                c == '-'
+            } else {
+                c.is_ascii_digit()
+            }
+        });
+    if !shape {
+        return None;
+    }
+    let Some(time) = time else {
+        let start = OffsetDateTime::parse(&format!("{date}T00:00:00Z"), &Rfc3339).ok()?;
+        return Some((start, start + Duration::days(1)));
+    };
+    let full = if time.ends_with(['Z', 'z']) || time.contains(['+', '-']) {
+        text.to_owned()
+    } else {
+        format!("{text}Z")
+    };
+    let start = OffsetDateTime::parse(&full, &Rfc3339)
+        .ok()?
+        .replace_nanosecond(0)
+        .ok()?;
+    Some((start, start + Duration::seconds(1)))
 }
 #[derive(Debug, Default)]
 pub struct Filters {
@@ -166,6 +261,7 @@ impl Search {
             base: None,
             reviewer: None,
             title_only: false,
+            merged: None,
         };
         let mut repository = false;
         let mut kind = None;
@@ -253,6 +349,10 @@ impl Search {
                 ("head", value) if result.head.is_none() => result.head = Some(value.into()),
                 ("base", value) if result.base.is_none() => result.base = Some(value.into()),
                 ("in", "title") => result.title_only = true,
+                ("merged", value) => {
+                    let range = Range::parse(value)?;
+                    result.merged = Some(result.merged.map_or(range, |r| r.and(range)));
+                }
                 ("sort", value) if !sort_explicit => {
                     sort_explicit = true;
                     result.filters.sort = match value {
@@ -271,6 +371,11 @@ impl Search {
         if depth != 0 {
             return Err("unmatched search parenthesis".into());
         }
+        // Only a merged PR has a merge time. Asking Forgejo for closed PRs alone, not all, also
+        // keeps open ones out of its pages.
+        if result.merged.is_some() && state.is_none() {
+            result.state = State::Merged;
+        }
         if !sort_explicit && !result.filters.words.is_empty() {
             result.filters.sort = Sort::Relevance;
         }
@@ -281,6 +386,7 @@ impl Search {
             && (result.head.is_some()
                 || result.base.is_some()
                 || result.reviewer.is_some()
+                || result.merged.is_some()
                 || result.state == State::Merged)
         {
             return Err("PR qualifiers cannot filter issues".into());
@@ -330,11 +436,109 @@ mod tests {
             "is:open is:merged",
             "OR",
             "label:\"unclosed",
+            "merged:yesterday",
+            "merged:>=2026-11",
+            "merged:>=2026-02-30",
+            "merged:*..*",
+            "merged:2026-11-01..",
+            "merged:>=2026-11-01T25:00:00",
         ] {
             assert!(
                 Search::parse(&format!("repo:o/r type:pr {term}"), "viewer").is_err(),
                 "{term}"
             );
         }
+    }
+
+    /// gh passes `--search` through, so `pr list --state merged --search "merged:>=D"` reaches
+    /// the gateway as one query with both (#375).
+    #[test]
+    fn merged_takes_githubs_date_ranges() {
+        let matches = |range: &str, at: &str| {
+            Search::parse(&format!("repo:o/r is:pr merged:{range}"), "viewer")
+                .unwrap()
+                .merged
+                .unwrap()
+                .contains(Some(at))
+        };
+        for (range, inside, outside) in [
+            (
+                ">=2026-11-01",
+                "2026-11-01T00:00:00Z",
+                "2026-10-31T23:59:59Z",
+            ),
+            (
+                ">2026-11-01",
+                "2026-11-02T00:00:00Z",
+                "2026-11-01T23:59:59Z",
+            ),
+            (
+                "<2026-11-01",
+                "2026-10-31T23:59:59Z",
+                "2026-11-01T00:00:00Z",
+            ),
+            (
+                "<=2026-11-01",
+                "2026-11-01T23:59:59Z",
+                "2026-11-02T00:00:00Z",
+            ),
+            ("2026-11-01", "2026-11-01T12:00:00Z", "2026-11-02T00:00:00Z"),
+            (
+                "2026-11-01..2026-11-03",
+                "2026-11-03T23:59:59Z",
+                "2026-11-04T00:00:00Z",
+            ),
+            (
+                "2026-11-01..*",
+                "2027-01-01T00:00:00Z",
+                "2026-10-31T23:59:59Z",
+            ),
+            (
+                "*..2026-11-01",
+                "2020-01-01T00:00:00Z",
+                "2026-11-02T00:00:00Z",
+            ),
+            // Forgejo answers in its own offset: this is 2026-10-31T23:30:00Z.
+            (
+                ">=2026-11-01",
+                "2026-11-01T09:00:00+09:00",
+                "2026-11-01T08:30:00+09:00",
+            ),
+            (
+                ">=2026-11-01T10:00:00",
+                "2026-11-01T10:00:00Z",
+                "2026-11-01T09:59:59Z",
+            ),
+            (
+                ">2026-11-01T10:00:00+02:00",
+                "2026-11-01T08:00:01Z",
+                "2026-11-01T08:00:00Z",
+            ),
+        ] {
+            assert!(matches(range, inside), "{range} holds {inside}");
+            assert!(!matches(range, outside), "{range} leaves out {outside}");
+        }
+        let s = Search::parse(
+            "repo:o/r type:pr merged:>=2026-11-01 merged:<2026-11-03",
+            "viewer",
+        )
+        .unwrap();
+        let range = s.merged.unwrap();
+        assert!(range.contains(Some("2026-11-02T23:59:59Z")));
+        assert!(!range.contains(Some("2026-11-03T00:00:00Z")));
+        assert!(!range.contains(Some("2026-10-31T00:00:00Z")));
+        assert!(!range.contains(None), "an unmerged PR has no merge time");
+        assert_eq!(s.state, State::Merged, "only merged PRs match merged:");
+        assert_eq!(
+            s.filters.upstream(s.state, s.kind)[0],
+            ("state", "closed".into())
+        );
+        let s = Search::parse("repo:o/r type:pr is:open merged:>=2026-11-01", "viewer").unwrap();
+        assert_eq!(
+            s.state,
+            State::Open,
+            "GitHub answers this with no PRs, not an error"
+        );
+        assert!(Search::parse("repo:o/r type:issue merged:>=2026-11-01", "viewer").is_err());
     }
 }
