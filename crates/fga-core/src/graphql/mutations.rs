@@ -192,13 +192,14 @@ impl Mutation {
             return Err(archived());
         }
         let session = ctx.data_unchecked::<Session>();
+        let body = restore_media(ctx, session, input.body.as_deref().unwrap_or(""));
         let source = session
             .create_issue(
                 &id.owner,
                 &id.repository,
                 forgejo::CreateIssue {
                     title: &input.title,
-                    body: input.body.as_deref().unwrap_or(""),
+                    body: &body,
                 },
             )
             .await
@@ -276,8 +277,9 @@ impl Mutation {
     ) -> async_graphql::Result<Option<AddCommentPayload>> {
         let id = subject(ctx, &input.subject_id).await?;
         let session = ctx.data_unchecked::<Session>();
+        let body = restore_media(ctx, session, &input.body);
         let source = session
-            .add_comment(&id.owner, &id.repository, id.number, &input.body)
+            .add_comment(&id.owner, &id.repository, id.number, &body)
             .await
             .map_err(write_error)?;
         Ok(Some(AddCommentPayload {
@@ -545,6 +547,7 @@ async fn merge(
 ) -> async_graphql::Result<PullRequest> {
     let id = id(value, "PullRequest")?;
     let session = ctx.data_unchecked::<Session>();
+    let body = body.map(|body| restore_media(ctx, session, &body));
     let method = method.unwrap_or(PullRequestMergeMethod::Merge);
     let (method, style) = match method {
         PullRequestMergeMethod::Merge => ("merge", "Merge commits"),
@@ -654,8 +657,9 @@ pub struct IssueCommentEdge {
     pub node: Option<IssueComment>,
 }
 
-/// Puts back the Forgejo URL of each gateway media link this caller was given, so a description
-/// read through the gateway and written back never stores a link that expires.
+/// Puts back the Forgejo URL of each gateway media link this caller was given, so text read
+/// through the gateway and written back (a description, a comment, a commit message) never stores
+/// a link that expires.
 fn restore_media(ctx: &Context<'_>, session: &Session, body: &str) -> String {
     match (
         ctx.data_opt::<crate::media::MediaStore>(),

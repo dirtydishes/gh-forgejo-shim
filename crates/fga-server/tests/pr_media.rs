@@ -37,6 +37,7 @@ async fn start_gateway(with_media: bool) -> Harness {
     let media_fetches = image_fetches.clone();
     let saves = saved_bodies.clone();
     let created = saved_bodies.clone();
+    let commented = saved_bodies.clone();
 
     let pr_body = format!(
         "## Evidence\n\n\
@@ -127,6 +128,25 @@ async fn start_gateway(with_media: bool) -> Harness {
                     let body = payload["body"].as_str().unwrap_or("").to_owned();
                     saves.lock().unwrap().push(body.clone());
                     Json(pull_json(body))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/repos/org/priv/issues/1/comments",
+            post(move |Json(payload): Json<Value>| {
+                let commented = commented.clone();
+                async move {
+                    let body = payload["body"].as_str().unwrap_or("").to_owned();
+                    commented.lock().unwrap().push(body.clone());
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({
+                            "id": 7, "body": body,
+                            "user": {"id": 1, "login": "alice", "avatar_url": "https://forge.test/a"},
+                            "created_at": "2026-12-01T00:00:00Z",
+                            "html_url": "https://forge.test/org/priv/pulls/1#issuecomment-7"
+                        })),
+                    )
                 }
             }),
         )
@@ -525,7 +545,7 @@ async fn server_mode_proxies_authorized_raster_images_isolates_users_and_restore
     .await;
     assert_eq!(c_status, 200);
     assert!(c_reply.get("errors").is_none(), "{c_reply}");
-    let saved = harness.saved_bodies.lock().unwrap();
+    let saved = harness.saved_bodies.lock().unwrap().clone();
     assert_eq!(saved.len(), 2);
     assert!(
         saved[1].contains(&format!(
@@ -538,6 +558,32 @@ async fn server_mode_proxies_authorized_raster_images_isolates_users_and_restore
         extract_media_tokens(&saved[1]).is_empty(),
         "ephemeral URL leaked into created body: {}",
         saved[1]
+    );
+
+    // 9. Quoting the description in a comment restores the same way.
+    let comment = r#"mutation($id: ID!, $body: String!) {
+        addComment(input: { subjectId: $id, body: $body }) { commentEdge { node { id } } }
+    }"#;
+    let (a_status, a_reply) = graphql(
+        harness.addr,
+        "alice",
+        comment,
+        json!({"id": pr_id, "body": body}),
+    )
+    .await;
+    assert_eq!(a_status, 200);
+    assert!(a_reply.get("errors").is_none(), "{a_reply}");
+    let saved = harness.saved_bodies.lock().unwrap();
+    assert_eq!(saved.len(), 3);
+    assert!(
+        extract_media_tokens(&saved[2]).is_empty(),
+        "ephemeral URL leaked into a comment: {}",
+        saved[2]
+    );
+    assert!(
+        saved[2].contains("https://forge.test/org/priv/media/branch/main/docs/after.jpg"),
+        "{}",
+        saved[2]
     );
 }
 
