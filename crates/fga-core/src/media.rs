@@ -1339,6 +1339,15 @@ fn parse_forge_media_url(
             (before.to_owned(), Some(raw_fragment.to_owned()))
         }
     };
+    // The original goes back wherever its capability URL stands when text is written back, which
+    // may not be where it came from (a client can move a link). Rewrite only a URL that reads the
+    // same bare in Markdown, inside `<...>` and in an HTML attribute.
+    if !original_without_fragment
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?[]@!$%*+,;=".contains(&b))
+    {
+        return None;
+    }
 
     Some((target, original_without_fragment, fragment))
 }
@@ -1506,7 +1515,7 @@ mod tests {
              ```\n\
              <p><img alt='src=\"decoy\"' src=\"https://forge.test/o/r/raw/commit/{sha}/d.png\" width=\"480\"></p>\n\
              <!-- <img src=\"https://forge.test/o/r/raw/commit/{sha}/commented.png\"> -->\n\
-             <img src='https://forge.test/api/v1/repos/o/r/raw/e.png?ref=main&amp;x=1'>\n"
+             <img src='https://forge.test/api/v1/repos/o/r/raw/e.png?ref=main'>\n"
         );
         let spans = extract_image_spans(&md, &base);
         let paths: Vec<&str> = spans.iter().map(|s| s.target.path[0].as_str()).collect();
@@ -1521,7 +1530,7 @@ mod tests {
         );
         assert_eq!(
             &md[spans[4].range.clone()],
-            "https://forge.test/api/v1/repos/o/r/raw/e.png?ref=main&amp;x=1"
+            "https://forge.test/api/v1/repos/o/r/raw/e.png?ref=main"
         );
     }
 
@@ -1834,15 +1843,9 @@ mod tests {
             "<img src='https://forge.test/api/v1/repos/o/r/raw/a.png#&#39;/onerror=alert(1)//'>";
         assert!(extract_image_spans(html, &base).is_empty());
 
-        // A `#` inside a character reference isn't a fragment: the whole URL is restored.
+        // A `#` inside a character reference isn't a fragment, and such a URL is left alone.
         let entity = r#"<img src="https://forge.test/o/r/raw/branch/main/a.png?x=&#39;">"#;
-        let spans = extract_image_spans(entity, &base);
-        assert_eq!(spans.len(), 1);
-        assert_eq!(
-            spans[0].original_without_fragment,
-            "https://forge.test/o/r/raw/branch/main/a.png?x=&#39;"
-        );
-        assert_eq!(spans[0].fragment, None);
+        assert!(extract_image_spans(entity, &base).is_empty());
 
         // A plain fragment is kept.
         let plain = "![a](https://forge.test/o/r/raw/branch/main/a.png#gh-dark-mode-only)";
@@ -1884,5 +1887,23 @@ mod tests {
         // `<imgx>` is not `<img>`.
         let other = r#"<imgx src="https://forge.test/o/r/raw/branch/main/c.png">"#;
         assert!(extract_image_spans(other, &base).is_empty());
+    }
+
+    #[test]
+    fn only_urls_that_read_the_same_in_every_context_are_rewritten() {
+        let base = public();
+        for written in [
+            "![a](<https://forge.test/o/r/raw/branch/main/my pic.png>)",
+            r#"<img src="https://forge.test/api/v1/repos/o/r/raw/e.png?ref=main&amp;x=1">"#,
+            "![a](https://forge.test/o/r/raw/branch/main/a(1).png)",
+            r#"<img src="https://forge.test/o/r/raw/branch/main/a'.png">"#,
+        ] {
+            assert!(
+                extract_image_spans(written, &base).is_empty(),
+                "should leave {written} alone"
+            );
+        }
+        let encoded = "![a](https://forge.test/o/r/raw/branch/main/my%20pic.png)";
+        assert_eq!(extract_image_spans(encoded, &base).len(), 1);
     }
 }
