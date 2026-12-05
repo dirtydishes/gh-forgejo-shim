@@ -562,14 +562,11 @@ async fn launcher_mode_without_media_proxy_leaves_body_untouched_and_404s_media_
     assert_eq!(s_media, 404);
 }
 
-#[tokio::test]
-async fn cold_cache_body_and_body_html_coalesce_fetches_for_sixteen_images() {
+/// A server-mode gateway in front of one private PR whose description is `body`, serving every
+/// raw file as a PNG. Returns its address and the count of image fetches.
+async fn start_single_pr_gateway(body: String) -> (SocketAddr, Arc<AtomicUsize>) {
     let fetches = Arc::new(AtomicUsize::new(0));
     let fetches_clone = fetches.clone();
-    let body: String = (0..16)
-        .map(|i| format!("![img{i}](https://forge.test/org/priv/raw/commit/{SHA}/docs/img{i}.png)"))
-        .collect::<Vec<_>>()
-        .join("\n\n");
     let repo_json = || {
         json!({
             "id": 1, "name": "priv", "full_name": "org/priv",
@@ -597,7 +594,7 @@ async fn cold_cache_body_and_body_html_coalesce_fetches_for_sixteen_images() {
                 let body = body.clone();
                 async move {
                     Json(json!({
-                        "id": 42, "number": 1, "title": "16 images", "body": body,
+                        "id": 42, "number": 1, "title": "Images", "body": body,
                         "state": "open", "merged": false, "draft": false,
                         "html_url": "https://forge.test/org/priv/pulls/1", "mergeable": true,
                         "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
@@ -633,14 +630,21 @@ async fn cold_cache_body_and_body_html_coalesce_fetches_for_sixteen_images() {
     let addr = listener.local_addr().unwrap();
     let state = AppState::new(vec![host], "3.19.0".into()).unwrap();
     tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
+    (addr, fetches)
+}
 
-    let (status, reply) = graphql(
-        addr,
-        "alice",
-        r#"{ repository(owner:"org", name:"priv") { pullRequest(number:1) { body bodyHTML } } }"#,
-        json!({}),
-    )
-    .await;
+const BODY_AND_HTML: &str =
+    r#"{ repository(owner:"org", name:"priv") { pullRequest(number:1) { body bodyHTML } } }"#;
+
+#[tokio::test]
+async fn cold_cache_body_and_body_html_coalesce_fetches_for_sixteen_images() {
+    let body: String = (0..16)
+        .map(|i| format!("![img{i}](https://forge.test/org/priv/raw/commit/{SHA}/docs/img{i}.png)"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let (addr, fetches) = start_single_pr_gateway(body).await;
+
+    let (status, reply) = graphql(addr, "alice", BODY_AND_HTML, json!({})).await;
     assert_eq!(status, 200);
     assert!(reply.get("errors").is_none(), "{reply}");
     let pr = &reply["data"]["repository"]["pullRequest"];
@@ -649,4 +653,34 @@ async fn cold_cache_body_and_body_html_coalesce_fetches_for_sixteen_images() {
     assert_eq!(md_tokens.len(), 16);
     assert_eq!(html_tokens, md_tokens);
     assert_eq!(fetches.load(Ordering::Relaxed), 16);
+}
+
+#[tokio::test]
+async fn body_html_still_renders_when_capability_urls_push_the_body_past_the_render_cap() {
+    let images: String = (0..16)
+        .map(|i| format!("![i{i}](https://forge.test/org/priv/raw/branch/main/i{i}.png)\n\n"))
+        .collect();
+    let mut body = images.clone();
+    while body.len() < 65_400 {
+        body.push_str("word ");
+    }
+    assert!(body.len() <= 64 * 1024);
+    let (addr, _) = start_single_pr_gateway(body).await;
+
+    let (status, reply) = graphql(addr, "alice", BODY_AND_HTML, json!({})).await;
+    assert_eq!(status, 200);
+    assert!(reply.get("errors").is_none(), "{reply}");
+    let pr = &reply["data"]["repository"]["pullRequest"];
+    let md = pr["body"].as_str().unwrap();
+    assert_eq!(extract_media_tokens(md).len(), 16);
+    assert!(md.len() > 64 * 1024, "the rewrite must cross the cap");
+    let html = pr["bodyHTML"].as_str().unwrap();
+    assert!(
+        !html.contains("![i0]"),
+        "rendered as escaped text: {html:.300}"
+    );
+    assert!(
+        html.contains("https://forge.test/org/priv/raw/branch/main/i0.png"),
+        "{html:.300}"
+    );
 }

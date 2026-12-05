@@ -125,8 +125,15 @@ impl PullRequest {
     async fn body_html(&self, ctx: &Context<'_>) -> Html {
         let session = ctx.data_unchecked::<Session>();
         let public = ctx.data_opt::<Url>();
-        let body = self.rewritten_body(ctx).await;
-        Html(session.body_html(&body, public))
+        let rewritten = self.rewritten_body(ctx).await;
+        // Capability URLs are longer than most image links; never let them push a body past the
+        // size `map::markdown` renders, or one image would turn the whole description to text.
+        let body = if rewritten.len() > crate::map::markdown::MAX_RENDERED_BYTES {
+            &self.source.body
+        } else {
+            &rewritten
+        };
+        Html(session.body_html(body, public))
     }
     async fn url(&self) -> Uri {
         Uri(map::pull_web_url(&self.source.html_url))
