@@ -15,13 +15,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Bodies longer than this are shown as escaped paragraphs instead of rendered. GitHub caps a body
 /// at 65,536 characters; a larger one only reaches the gateway from Forgejo.
-const MAX_RENDERED_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_RENDERED_BYTES: usize = 64 * 1024;
 
 /// The sanitizer's HTML parser does work for each tag in proportion to how deeply the open elements
 /// nest, so nesting is what makes a body costly, not its length. A body whose Markdown nests deeper
 /// than this (blockquotes, lists, emphasis) is shown as escaped paragraphs; ordinary writing stays
 /// far below it.
-const MAX_DEPTH: usize = 64;
+pub(crate) const MAX_DEPTH: usize = 64;
 
 /// Raw HTML adds nesting the Markdown tree doesn't show. Past this many raw tags, a body's raw HTML
 /// is shown as text instead of passed to the sanitizer.
@@ -31,7 +31,7 @@ const MAX_RAW_TAGS: usize = 256;
 /// body can still ask for millions of cells. Past this many possible cells, tables are read as
 /// text. The bound is counted from the source: a table has at most one column more than the pipes
 /// on its delimiter line, and at most as many rows as the body has lines.
-const MAX_TABLE_CELLS: usize = 20_000;
+pub(crate) const MAX_TABLE_CELLS: usize = 20_000;
 
 /// Rendered HTML past this size isn't sanitized: the body is shown as escaped paragraphs. The
 /// sanitizer's time grows faster than the HTML in some shapes (a run of `&`, each written
@@ -247,7 +247,7 @@ fn draw(budget: &AtomicUsize, amount: usize) -> bool {
 }
 
 /// At most how many cells the body's tables could hold, filled-out rows included.
-fn table_cells_bound(body: &str) -> usize {
+pub(crate) fn table_cells_bound(body: &str) -> usize {
     let lines = body.lines().count();
     let widest = body
         .lines()
