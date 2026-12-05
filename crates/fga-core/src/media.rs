@@ -682,7 +682,15 @@ impl MediaStore {
 
     /// Restores any gateway capability media URLs issued to this caller back to their original
     /// Forgejo URLs so editing a PR description never persists ephemeral media URLs.
-    pub fn restore_markdown(&self, body: &str, session: &Session, public_url: &Url) -> String {
+    ///
+    /// A capability URL this caller can't restore (another token's, or one the gateway forgot
+    /// after a restart, eviction or expiry) fails the whole call, so it never reaches Forgejo.
+    pub fn restore_markdown(
+        &self,
+        body: &str,
+        session: &Session,
+        public_url: &Url,
+    ) -> Result<String, Unrestorable> {
         self.restore_markdown_at(body, session.token_hash(), public_url, Instant::now())
     }
 
@@ -692,10 +700,10 @@ impl MediaStore {
         user_hash: [u8; 32],
         public_url: &Url,
         now: Instant,
-    ) -> String {
+    ) -> Result<String, Unrestorable> {
         let prefix = media_url_prefix(public_url);
         if !body.contains(&prefix) {
-            return body.to_owned();
+            return Ok(body.to_owned());
         }
         let mut inner = self.inner.lock().expect("media store lock");
         inner.purge_expired(now);
@@ -721,14 +729,20 @@ impl MediaStore {
                     cursor = token_end;
                     continue;
                 }
+                return Err(Unrestorable);
             }
             out.push_str(&body[cursor..token_start]);
             cursor = token_start;
         }
         out.push_str(&body[cursor..]);
-        out
+        Ok(out)
     }
 }
+
+/// Text written back holds a gateway image link that the gateway can't turn back into its
+/// original Forgejo URL for this caller.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unrestorable;
 
 async fn fetch_target(
     session: &Session,
@@ -1650,12 +1664,14 @@ mod tests {
             "![pic]({})",
             build_media_url(&base, &tok_a, Some("gh-dark-mode-only"))
         );
-        let restored_a =
-            store.restore_markdown_at(&rewritten, user_a, &base, now + Duration::from_secs(120));
+        let restored_a = store
+            .restore_markdown_at(&rewritten, user_a, &base, now + Duration::from_secs(120))
+            .unwrap();
         assert_eq!(restored_a, format!("![pic]({orig}#gh-dark-mode-only)"));
+        // Another caller's link is refused rather than saved.
         let restored_b =
             store.restore_markdown_at(&rewritten, user_b, &base, now + Duration::from_secs(120));
-        assert_eq!(restored_b, rewritten);
+        assert_eq!(restored_b, Err(Unrestorable));
 
         // Eviction by byte budget (max_cache_bytes = 24, PNG_BYTES = 16 bytes).
         let target2 = MediaTarget {
@@ -1803,16 +1819,22 @@ mod tests {
         }
         let at = now + Duration::from_secs(10);
         let first = build_media_url(&base, &tokens[0], None);
-        assert_eq!(store.restore_markdown_at(&first, user, &base, at), first);
+        assert_eq!(
+            store.restore_markdown_at(&first, user, &base, at),
+            Err(Unrestorable)
+        );
         let last = build_media_url(&base, &tokens[3], None);
         assert_eq!(
             store.restore_markdown_at(&last, user, &base, at),
-            "https://forge.test/o/r/raw/branch/main/3.png"
+            Ok("https://forge.test/o/r/raw/branch/main/3.png".to_owned())
         );
 
         // Expired entries leave the map and give back their bytes.
         let later = now + Duration::from_secs(400);
-        assert_eq!(store.restore_markdown_at(&last, user, &base, later), last);
+        assert_eq!(
+            store.restore_markdown_at(&last, user, &base, later),
+            Err(Unrestorable)
+        );
         let inner = store.inner.lock().unwrap();
         assert!(inner.reverse.is_empty());
         assert!(inner.reverse_order.is_empty());
@@ -1860,7 +1882,7 @@ mod tests {
         );
         assert_eq!(
             store.restore_markdown_at(&body, user, &base, now),
-            format!("![a]({angle}) ![b]({escaped})")
+            Ok(format!("![a]({angle}) ![b]({escaped})"))
         );
     }
 

@@ -192,7 +192,7 @@ impl Mutation {
             return Err(archived());
         }
         let session = ctx.data_unchecked::<Session>();
-        let body = restore_media(ctx, session, input.body.as_deref().unwrap_or(""));
+        let body = restore_media(ctx, session, input.body.as_deref().unwrap_or(""))?;
         let source = session
             .create_issue(
                 &id.owner,
@@ -221,7 +221,7 @@ impl Mutation {
         } else {
             input.title
         };
-        let body = restore_media(ctx, session, input.body.as_deref().unwrap_or(""));
+        let body = restore_media(ctx, session, input.body.as_deref().unwrap_or(""))?;
         let mut source = session
             .create_pull(
                 &id.owner,
@@ -277,7 +277,7 @@ impl Mutation {
     ) -> async_graphql::Result<Option<AddCommentPayload>> {
         let id = subject(ctx, &input.subject_id).await?;
         let session = ctx.data_unchecked::<Session>();
-        let body = restore_media(ctx, session, &input.body);
+        let body = restore_media(ctx, session, &input.body)?;
         let source = session
             .add_comment(&id.owner, &id.repository, id.number, &body)
             .await
@@ -335,7 +335,10 @@ impl Mutation {
                 }
             })
             .transpose()?;
-        let body = input.body.map(|body| restore_media(ctx, session, &body));
+        let body = input
+            .body
+            .map(|body| restore_media(ctx, session, &body))
+            .transpose()?;
         let pull = edit(
             ctx,
             &input.pull_request_id,
@@ -547,7 +550,9 @@ async fn merge(
 ) -> async_graphql::Result<PullRequest> {
     let id = id(value, "PullRequest")?;
     let session = ctx.data_unchecked::<Session>();
-    let body = body.map(|body| restore_media(ctx, session, &body));
+    let body = body
+        .map(|body| restore_media(ctx, session, &body))
+        .transpose()?;
     let method = method.unwrap_or(PullRequestMergeMethod::Merge);
     let (method, style) = match method {
         PullRequestMergeMethod::Merge => ("merge", "Merge commits"),
@@ -659,13 +664,23 @@ pub struct IssueCommentEdge {
 
 /// Puts back the Forgejo URL of each gateway media link this caller was given, so text read
 /// through the gateway and written back (a description, a comment, a commit message) never stores
-/// a link that expires.
-fn restore_media(ctx: &Context<'_>, session: &Session, body: &str) -> String {
+/// a link that expires. Text holding a gateway image link it can't put back is refused before any
+/// write, since saving it would store a link that lets anyone load the image while it lasts.
+fn restore_media(
+    ctx: &Context<'_>,
+    session: &Session,
+    body: &str,
+) -> async_graphql::Result<String> {
     match (
         ctx.data_opt::<crate::media::MediaStore>(),
         ctx.data_opt::<url::Url>(),
     ) {
-        (Some(media), Some(public)) => media.restore_markdown(body, session, public),
-        _ => body.to_owned(),
+        (Some(media), Some(public)) => media.restore_markdown(body, session, public).map_err(|_| {
+            async_graphql::Error::new(
+                "The text holds an image link from this gateway that has expired or wasn't issued to this login. Read the pull request again and redo the change.",
+            )
+            .extend_with(|_, e| e.set("type", "UNPROCESSABLE"))
+        }),
+        _ => Ok(body.to_owned()),
     }
 }
