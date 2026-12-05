@@ -1275,12 +1275,12 @@ fn parse_forge_media_url(
                 path: path.iter().map(|s| (*s).to_owned()).collect(),
             }
         }
-        // Forgejo web: /{owner}/{repo}/(raw|media)/(commit|branch|tag)/{rev}/{path...}
+        // Forgejo web: /{owner}/{repo}/(raw|media)/commit/{sha}/{path...}
         [
             owner,
             repo,
             kind @ ("raw" | "media"),
-            "commit" | "branch" | "tag",
+            "commit",
             rev,
             path @ ..,
         ] if !path.is_empty() && !owner.eq_ignore_ascii_case("api") && is_ref_name(rev) => {
@@ -1296,6 +1296,27 @@ fn parse_forge_media_url(
                 path: path.iter().map(|s| (*s).to_owned()).collect(),
             }
         }
+        // Forgejo web: /{owner}/{repo}/(raw|media)/(branch|tag)/{ref...}/{path...}. A branch or
+        // tag name may hold `/`, so the URL alone can't say where it ends. Forgejo's API takes
+        // `{ref}/{path}` as the file path and finds the ref the way its web pages do, so the
+        // whole rest goes upstream as the path, with no `ref`.
+        [
+            owner,
+            repo,
+            kind @ ("raw" | "media"),
+            "branch" | "tag",
+            rest @ ..,
+        ] if rest.len() >= 2 && !owner.eq_ignore_ascii_case("api") => MediaTarget {
+            owner: (*owner).to_owned(),
+            repo: (*repo).to_owned(),
+            kind: if *kind == "media" {
+                MediaKind::Media
+            } else {
+                MediaKind::Raw
+            },
+            rev: None,
+            path: rest.iter().map(|s| (*s).to_owned()).collect(),
+        },
         _ => return None,
     };
 
@@ -1426,8 +1447,18 @@ mod tests {
             &sub,
         )
         .expect("subpath URL");
-        assert_eq!(sub_target.rev.as_deref(), Some("v1.0"));
-        assert_eq!(sub_target.path, vec!["pic.png"]);
+        assert_eq!(sub_target.rev, None);
+        assert_eq!(sub_target.path, vec!["v1.0", "pic.png"]);
+
+        // A branch name holding `/` goes upstream whole, for Forgejo to resolve.
+        let (slash_target, _, _) = parse_forge_media_url(
+            "https://forge.test/org/app/raw/branch/feature/screenshots/a.png",
+            "https://forge.test/org/app/raw/branch/feature/screenshots/a.png",
+            &base,
+        )
+        .expect("slashed branch URL");
+        assert_eq!(slash_target.rev, None);
+        assert_eq!(slash_target.path, vec!["feature", "screenshots", "a.png"]);
 
         // Root-relative forge URL
         let (rel_target, _, _) = parse_forge_media_url(
@@ -1437,7 +1468,7 @@ mod tests {
         )
         .expect("root-relative URL");
         assert_eq!(rel_target.owner, "org");
-        assert_eq!(rel_target.path, vec!["pic.png"]);
+        assert_eq!(rel_target.path, vec!["main", "pic.png"]);
 
         // Rejected: other host, wrong scheme, wrong port, userinfo, traversal, non-raw page
         for bad in [
@@ -1610,7 +1641,7 @@ mod tests {
         );
         let spans = extract_image_spans(&sparse, &base);
         assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].target.path, vec!["a.png"]);
+        assert_eq!(spans[0].target.path, vec!["main", "a.png"]);
 
         // Deeply nested blockquotes: iterative traversal caps at MAX_DEPTH without stack overflow.
         let deep = format!(
@@ -1619,7 +1650,7 @@ mod tests {
         );
         let spans = extract_image_spans(&deep, &base);
         assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].target.path, vec!["top.png"]);
+        assert_eq!(spans[0].target.path, vec!["main", "top.png"]);
     }
 
     #[test]
@@ -1849,7 +1880,7 @@ mod tests {
         let both = r#"<div title="<img src=x>"></div><IMG/src="https://forge.test/o/r/raw/branch/main/b.png">"#;
         let spans = extract_image_spans(both, &base);
         assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].target.path, vec!["b.png"]);
+        assert_eq!(spans[0].target.path, vec!["main", "b.png"]);
         // `<imgx>` is not `<img>`.
         let other = r#"<imgx src="https://forge.test/o/r/raw/branch/main/c.png">"#;
         assert!(extract_image_spans(other, &base).is_empty());
