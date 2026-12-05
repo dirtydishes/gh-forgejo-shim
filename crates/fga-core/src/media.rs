@@ -708,35 +708,24 @@ pub fn is_valid_token(token: &str) -> bool {
     token.len() == TOKEN_ENCODED_LEN && token.bytes().all(is_token_byte)
 }
 
+/// Where capability URLs live: the gateway's routes sit at the root of the forge's host, as
+/// GitHub's do, even when Forgejo itself is served under a path.
 fn media_url_prefix(public_url: &Url) -> String {
-    let mut url = public_url.clone();
-    url.set_query(None);
-    url.set_fragment(None);
-    {
-        let mut segments = url.path_segments_mut().expect("validated HTTP URL");
-        segments.pop_if_empty();
-        segments.extend(["api", "v3", "_fga", "media"]);
-    }
-    let mut s = url.to_string();
-    if !s.ends_with('/') {
-        s.push('/');
-    }
-    s
+    format!(
+        "{}{MEDIA_PATH_PREFIX}",
+        public_url.origin().ascii_serialization()
+    )
 }
 
+/// `fragment` is one [`parse_forge_media_url`] accepted, so it reads the same in any context.
 fn build_media_url(public_url: &Url, token: &str, fragment: Option<&str>) -> String {
-    let mut url = public_url.clone();
-    url.set_query(None);
-    url.set_fragment(None);
-    {
-        let mut segments = url.path_segments_mut().expect("validated HTTP URL");
-        segments.pop_if_empty();
-        segments.extend(["api", "v3", "_fga", "media", token]);
-    }
+    let mut url = media_url_prefix(public_url);
+    url.push_str(token);
     if let Some(fragment) = fragment {
-        url.set_fragment(Some(fragment));
+        url.push('#');
+        url.push_str(fragment);
     }
-    url.to_string()
+    url
 }
 
 /// Identifies safe raster image formats strictly from magic bytes. Never accepts SVG, HTML, text,
@@ -1832,5 +1821,18 @@ mod tests {
             "https://forge.test/o/r/raw/branch/main/a.png"
         );
         assert_eq!(spans[0].fragment.as_deref(), Some("gh-dark-mode-only"));
+    }
+
+    #[test]
+    fn capability_urls_sit_at_the_host_root_when_forgejo_is_under_a_path() {
+        let under_path = Url::parse("https://forge.test:8443/forgejo/").unwrap();
+        assert_eq!(
+            build_media_url(&under_path, "TOKEN", Some("frag")),
+            "https://forge.test:8443/api/v3/_fga/media/TOKEN#frag"
+        );
+        assert_eq!(
+            media_url_prefix(&under_path),
+            "https://forge.test:8443/api/v3/_fga/media/"
+        );
     }
 }
