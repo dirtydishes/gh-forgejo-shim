@@ -220,6 +220,7 @@ impl Mutation {
         } else {
             input.title
         };
+        let body = restore_media(ctx, session, input.body.as_deref().unwrap_or(""));
         let mut source = session
             .create_pull(
                 &id.owner,
@@ -228,7 +229,7 @@ impl Mutation {
                     base: &input.base_ref_name,
                     head: &input.head_ref_name,
                     title: &title,
-                    body: input.body.as_deref().unwrap_or(""),
+                    body: &body,
                 },
             )
             .await
@@ -332,16 +333,7 @@ impl Mutation {
                 }
             })
             .transpose()?;
-        let body = match (
-            input.body,
-            ctx.data_opt::<crate::media::MediaStore>(),
-            ctx.data_opt::<url::Url>(),
-        ) {
-            (Some(body), Some(media), Some(public)) => {
-                Some(media.restore_markdown(&body, session, public))
-            }
-            (body, _, _) => body,
-        };
+        let body = input.body.map(|body| restore_media(ctx, session, &body));
         let pull = edit(
             ctx,
             &input.pull_request_id,
@@ -660,4 +652,16 @@ pub struct AddCommentPayload {
 #[derive(SimpleObject)]
 pub struct IssueCommentEdge {
     pub node: Option<IssueComment>,
+}
+
+/// Puts back the Forgejo URL of each gateway media link this caller was given, so a description
+/// read through the gateway and written back never stores a link that expires.
+fn restore_media(ctx: &Context<'_>, session: &Session, body: &str) -> String {
+    match (
+        ctx.data_opt::<crate::media::MediaStore>(),
+        ctx.data_opt::<url::Url>(),
+    ) {
+        (Some(media), Some(public)) => media.restore_markdown(body, session, public),
+        _ => body.to_owned(),
+    }
 }

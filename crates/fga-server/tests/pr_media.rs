@@ -6,7 +6,7 @@ use axum::{
     extract::Path,
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::{get, patch},
+    routing::{get, patch, post},
 };
 use fga_core::{forgejo::Forgejo, map::WipPrefixes};
 use fga_server::{AppState, Host, app};
@@ -36,6 +36,7 @@ async fn start_gateway(with_media: bool) -> Harness {
     let fetches = image_fetches.clone();
     let media_fetches = image_fetches.clone();
     let saves = saved_bodies.clone();
+    let created = saved_bodies.clone();
 
     let pr_body = format!(
         "## Evidence\n\n\
@@ -126,6 +127,17 @@ async fn start_gateway(with_media: bool) -> Harness {
                     let body = payload["body"].as_str().unwrap_or("").to_owned();
                     saves.lock().unwrap().push(body.clone());
                     Json(pull_json(body))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/repos/org/priv/pulls",
+            post(move |Json(payload): Json<Value>| {
+                let created = created.clone();
+                async move {
+                    let body = payload["body"].as_str().unwrap_or("").to_owned();
+                    created.lock().unwrap().push(body.clone());
+                    (StatusCode::CREATED, Json(pull_json(body)))
                 }
             }),
         )
@@ -260,7 +272,7 @@ fn extract_media_tokens(body: &str) -> Vec<String> {
 #[tokio::test]
 async fn server_mode_proxies_authorized_raster_images_isolates_users_and_restores_on_edit() {
     let harness = start_gateway(true).await;
-    let query = r#"{ repository(owner:"org", name:"priv") { pullRequest(number:1) { id body bodyHTML } } }"#;
+    let query = r#"{ repository(owner:"org", name:"priv") { id pullRequest(number:1) { id body bodyHTML } } }"#;
 
     // 1. Alice reads the PR: PNG and JPEG rewrite to capability URLs; external, .env, .svg and
     //    fenced code block URLs stay untouched.
@@ -269,6 +281,10 @@ async fn server_mode_proxies_authorized_raster_images_isolates_users_and_restore
     assert!(reply.get("errors").is_none(), "{reply}");
     let pr = &reply["data"]["repository"]["pullRequest"];
     let pr_id = pr["id"].as_str().unwrap().to_owned();
+    let repo_id = reply["data"]["repository"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let body = pr["body"].as_str().unwrap().to_owned();
     let body_html = pr["bodyHTML"].as_str().unwrap().to_owned();
 
@@ -466,7 +482,7 @@ async fn server_mode_proxies_authorized_raster_images_isolates_users_and_restore
     .await;
     assert_eq!(m_status, 200);
     assert!(m_reply.get("errors").is_none(), "{m_reply}");
-    let saved = harness.saved_bodies.lock().unwrap();
+    let saved = harness.saved_bodies.lock().unwrap().clone();
     assert_eq!(saved.len(), 1);
     assert!(
         saved[0].contains("- [x] Review screenshots"),
@@ -491,6 +507,37 @@ async fn server_mode_proxies_authorized_raster_images_isolates_users_and_restore
         extract_media_tokens(&saved[0]).is_empty(),
         "ephemeral URL leaked into saved body: {}",
         saved[0]
+    );
+
+    // 8. Opening a new PR with a description read through the gateway restores the same way.
+    let create = r#"mutation($repo: ID!, $body: String!) {
+        createPullRequest(input: {
+            repositoryId: $repo, baseRefName: "main", headRefName: "feat",
+            title: "Copy", body: $body
+        }) { pullRequest { number } }
+    }"#;
+    let (c_status, c_reply) = graphql(
+        harness.addr,
+        "alice",
+        create,
+        json!({"repo": repo_id, "body": body}),
+    )
+    .await;
+    assert_eq!(c_status, 200);
+    assert!(c_reply.get("errors").is_none(), "{c_reply}");
+    let saved = harness.saved_bodies.lock().unwrap();
+    assert_eq!(saved.len(), 2);
+    assert!(
+        saved[1].contains(&format!(
+            "![Built](https://forge.test/org/priv/raw/commit/{SHA}/docs/before.png#gh-dark-mode-only)"
+        )),
+        "{}",
+        saved[1]
+    );
+    assert!(
+        extract_media_tokens(&saved[1]).is_empty(),
+        "ephemeral URL leaked into created body: {}",
+        saved[1]
     );
 }
 
