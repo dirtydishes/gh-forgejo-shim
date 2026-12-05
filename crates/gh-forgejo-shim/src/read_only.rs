@@ -3035,6 +3035,8 @@ mod tests {
         branch_summary: Option<Value>,
         /// Whether the base has commits the head lacks.
         behind: bool,
+        /// Whether the forge can't make the compare.
+        compare_fails: bool,
         /// Whether reading the head's statuses fails, as when the API can't be reached.
         statuses_fail: bool,
         reviews: Vec<Value>,
@@ -3076,6 +3078,7 @@ mod tests {
                 protections_forbidden: false,
                 branch_summary: None,
                 behind: false,
+                compare_fails: false,
                 statuses_fail: false,
                 reviews: Vec::new(),
                 merge_reads: RefCell::new(Vec::new()),
@@ -3261,6 +3264,12 @@ mod tests {
         ) -> ForgejoResult<bool> {
             self.merge_reads.borrow_mut().push("compare");
             assert_eq!((base, head), ("def456", "abc123"));
+            if self.compare_fails {
+                return Err(ForgejoError::http(
+                    404,
+                    "Forgejo API returned HTTP 404: not found",
+                ));
+            }
             Ok(self.behind)
         }
 
@@ -4450,6 +4459,22 @@ mod tests {
             branch_summary: None,
             ..FakeApi::default()
         };
+
+        assert_eq!(merge_state_of(&client), "UNKNOWN");
+    }
+
+    #[test]
+    fn pr_view_reports_unknown_when_the_forge_cannot_compare_head_and_base() {
+        let client = as_admin(FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            check_statuses: vec![check_status("success")],
+            protection: main_rule(Protection {
+                block_on_outdated_branch: true,
+                ..Protection::default()
+            }),
+            compare_fails: true,
+            ..FakeApi::default()
+        });
 
         assert_eq!(merge_state_of(&client), "UNKNOWN");
     }

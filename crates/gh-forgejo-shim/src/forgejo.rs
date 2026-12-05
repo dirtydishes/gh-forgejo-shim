@@ -586,8 +586,9 @@ impl ForgejoClient {
 
     /// Whether `base` has commits that `head` lacks. Forgejo's compare reports no `behind_by`,
     /// so this compares the other way round and counts the commits, as the gateway does.
+    /// A compare the forge can't make is an error, never "not behind".
     pub fn head_behind_base(&self, repo: &RepoRef, base: &str, head: &str) -> ForgejoResult<bool> {
-        let reverse = match self.request_json(
+        let reverse = self.request_json(
             Method::GET,
             format!(
                 "{}/compare/{}...{}",
@@ -596,11 +597,7 @@ impl ForgejoClient {
                 path_segment(base)?
             ),
             None,
-        ) {
-            Ok(value) => value,
-            Err(error) if error.status() == Some(404) => return Ok(false),
-            Err(error) => return Err(error),
-        };
+        )?;
         reverse["total_commits"]
             .as_u64()
             .map(|commits| commits > 0)
