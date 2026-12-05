@@ -626,7 +626,7 @@ async fn server_mode_proxies_authorized_raster_images_isolates_users_and_restore
     .await;
     assert_eq!(a_status, 200);
     assert!(a_reply.get("errors").is_none(), "{a_reply}");
-    let saved = harness.saved_bodies.lock().unwrap();
+    let saved = harness.saved_bodies.lock().unwrap().clone();
     assert_eq!(saved.len(), 3);
     assert!(
         extract_media_tokens(&saved[2]).is_empty(),
@@ -638,6 +638,24 @@ async fn server_mode_proxies_authorized_raster_images_isolates_users_and_restore
         "{}",
         saved[2]
     );
+
+    // 10. Text holding links the gateway can't put back for this caller (Alice's links, sent
+    //     with Bob's token) is refused, and nothing reaches Forgejo.
+    let (r_status, r_reply) = graphql(
+        harness.addr,
+        "bob",
+        comment,
+        json!({"id": pr_id, "body": body}),
+    )
+    .await;
+    assert_eq!(r_status, 200);
+    assert!(
+        r_reply["errors"][0]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Read the pull request again")),
+        "{r_reply}"
+    );
+    assert_eq!(harness.saved_bodies.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
