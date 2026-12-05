@@ -1609,6 +1609,21 @@ mod tests {
     }
 
     #[test]
+    fn head_behind_base_reports_a_compare_the_forge_cannot_make_as_an_error() -> TestResult {
+        let (host, handle) = start_fake_server(vec![FakeResponse::status(404, "Not Found", "{}")])?;
+        let client = ForgejoClient::new(None).with_scheme("http");
+        let repo = RepoRef::new(host, "owner", "repo");
+        let result = client.head_behind_base(&repo, "def456", "abc123");
+        let requests = finish_fake_server(handle)?;
+        assert_eq!(result.expect_err("no compare").status(), Some(404));
+        assert_eq!(
+            requests[0].request_line,
+            "GET /api/v1/repos/owner/repo/compare/abc123...def456 HTTP/1.1"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn check_statuses_reject_invalid_dtos_instead_of_reporting_no_checks() -> TestResult {
         let (host, handle) = start_fake_server(vec![FakeResponse::json(
             r#"[{"context":"ci","state":"success"}]"#,
