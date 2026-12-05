@@ -16,7 +16,7 @@ use std::{
     net::{SocketAddr, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -28,6 +28,8 @@ struct Harness {
     addr: SocketAddr,
     image_fetches: Arc<AtomicUsize>,
     saved_bodies: Arc<Mutex<Vec<String>>>,
+    /// Once set, Carol can still read the PR but no longer the repository's files.
+    carol_revoked: Arc<AtomicBool>,
 }
 
 async fn start_gateway(with_media: bool) -> Harness {
@@ -38,6 +40,10 @@ async fn start_gateway(with_media: bool) -> Harness {
     let saves = saved_bodies.clone();
     let created = saved_bodies.clone();
     let commented = saved_bodies.clone();
+    let carol_revoked = Arc::new(AtomicBool::new(false));
+    let revoked_repo = carol_revoked.clone();
+    let revoked_raw = carol_revoked.clone();
+    let revoked_media = carol_revoked.clone();
 
     let pr_body = format!(
         "## Evidence\n\n\
@@ -94,7 +100,18 @@ async fn start_gateway(with_media: bool) -> Harness {
     let upstream = Router::new()
         .route(
             "/api/v1/repos/org/priv",
-            get(move || async move { Json(repo_json()) }),
+            get(move |headers: HeaderMap| {
+                let revoked = revoked_repo.clone();
+                async move {
+                    let mut repo = repo_json();
+                    if revoked.load(Ordering::Relaxed)
+                        && headers.get("authorization").is_some_and(|v| v == "token carol")
+                    {
+                        repo["permissions"]["pull"] = json!(false);
+                    }
+                    Json(repo)
+                }
+            }),
         )
         .route(
             "/api/v1/user",
@@ -165,12 +182,15 @@ async fn start_gateway(with_media: bool) -> Harness {
             "/api/v1/repos/org/priv/raw/{*path}",
             get(move |headers: HeaderMap, Path(path): Path<String>| {
                 let fetches = fetches.clone();
+                let revoked = revoked_raw.clone();
                 async move {
                     let auth = headers
                         .get("authorization")
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("");
-                    if auth == "token bob" {
+                    if auth == "token bob"
+                        || (auth == "token carol" && revoked.load(Ordering::Relaxed))
+                    {
                         return StatusCode::NOT_FOUND.into_response();
                     }
                     fetches.fetch_add(1, Ordering::Relaxed);
@@ -199,12 +219,15 @@ async fn start_gateway(with_media: bool) -> Harness {
             "/api/v1/repos/org/priv/media/{*path}",
             get(move |headers: HeaderMap, Path(path): Path<String>| {
                 let fetches = media_fetches.clone();
+                let revoked = revoked_media.clone();
                 async move {
                     let auth = headers
                         .get("authorization")
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("");
-                    if auth == "token bob" {
+                    if auth == "token bob"
+                        || (auth == "token carol" && revoked.load(Ordering::Relaxed))
+                    {
                         return StatusCode::NOT_FOUND.into_response();
                     }
                     fetches.fetch_add(1, Ordering::Relaxed);
@@ -242,6 +265,7 @@ async fn start_gateway(with_media: bool) -> Harness {
         addr,
         image_fetches,
         saved_bodies,
+        carol_revoked,
     }
 }
 
@@ -485,6 +509,34 @@ async fn server_mode_proxies_authorized_raster_images_isolates_users_and_restore
     assert_eq!(carol_tokens.len(), 2);
     assert_ne!(carol_tokens[0], tokens[0]);
     assert_ne!(carol_tokens[1], tokens[1]);
+
+    // 6b. Carol loses read access to the repository's files but can still read the PR: her next
+    //     read hands out no image link, her old links stop working, and Alice's still work.
+    harness.carol_revoked.store(true, Ordering::Relaxed);
+    let (_, revoked_reply) = graphql(
+        harness.addr,
+        "carol",
+        r#"{ repository(owner:"org", name:"priv") { pullRequest(number:1) { body } } }"#,
+        json!({}),
+    )
+    .await;
+    let revoked_body = revoked_reply["data"]["repository"]["pullRequest"]["body"]
+        .as_str()
+        .unwrap();
+    assert!(
+        extract_media_tokens(revoked_body).is_empty(),
+        "{revoked_body}"
+    );
+    for (token, expected) in [(&carol_tokens[0], 404), (&tokens[0], 200)] {
+        let (status, _, _) = raw_http(
+            harness.addr,
+            format!(
+                "GET /api/v3/_fga/media/{token} HTTP/1.1\r\nHost: forge.test\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, expected);
+    }
 
     // 7. When Alice saves an edit (e.g. toggling a task checkbox), the gateway restores her
     //    capability URLs back to the canonical Forgejo URLs before sending PATCH to Forgejo.

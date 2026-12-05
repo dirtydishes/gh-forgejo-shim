@@ -385,6 +385,19 @@ impl MediaStore {
         }
     }
 
+    /// Drops this caller's cached copy of an image, and its link.
+    fn forget(&self, user_hash: [u8; 32], target: &MediaTarget, spelling: &str) {
+        let mut inner = self.inner.lock().expect("media store lock");
+        let key = (user_hash, target.clone(), spelling.to_owned());
+        if let Some(UserTargetEntry {
+            state: UserTargetState::Cached { cap_token_hash, .. },
+            ..
+        }) = inner.by_user_target.remove(&key)
+        {
+            inner.remove_entry(&cap_token_hash);
+        }
+    }
+
     /// Whether `token` still names a cached image. A read checks its links once more before it
     /// answers, since storing a new image can evict one it found earlier.
     fn is_live(&self, token: &str, now: Instant) -> bool {
@@ -548,6 +561,7 @@ impl MediaStore {
         let mut resolved: HashMap<(MediaTarget, String), String> = HashMap::new();
         let mut to_fetch: Vec<(MediaTarget, String)> = Vec::new();
         let mut seen: HashSet<(MediaTarget, String)> = HashSet::new();
+        let mut hits: Vec<((MediaTarget, String), String)> = Vec::new();
 
         for span in &spans {
             let key = (span.target.clone(), span.original_without_fragment.clone());
@@ -564,15 +578,39 @@ impl MediaStore {
                 &span.original_without_fragment,
                 now,
             ) {
-                UserLookup::Hit(token) => {
-                    resolved.insert(key, token);
-                }
+                UserLookup::Hit(token) => hits.push((key, token)),
                 UserLookup::Rejected => {}
                 UserLookup::Miss => {
                     if session.take_media_fetch() {
                         to_fetch
                             .push((span.target.clone(), span.original_without_fragment.clone()));
                     }
+                }
+            }
+        }
+
+        // A cached image was readable when it was stored. Hand its link out again only while the
+        // caller can still read the repository's files; otherwise forget it and let Forgejo decide.
+        let mut readable: HashMap<(String, String), bool> = HashMap::new();
+        for (key, token) in hits {
+            let repo = (key.0.owner.clone(), key.0.repo.clone());
+            let allowed = match readable.get(&repo) {
+                Some(&allowed) => allowed,
+                None => {
+                    let allowed = session
+                        .repository(&repo.0, &repo.1)
+                        .await
+                        .is_ok_and(|r| r.permissions.is_some_and(|p| p.pull));
+                    readable.insert(repo, allowed);
+                    allowed
+                }
+            };
+            if allowed {
+                resolved.insert(key, token);
+            } else {
+                self.forget(user_hash, &key.0, &key.1);
+                if session.take_media_fetch() {
+                    to_fetch.push(key);
                 }
             }
         }
