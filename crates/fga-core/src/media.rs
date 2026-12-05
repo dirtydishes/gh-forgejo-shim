@@ -13,6 +13,7 @@
 //! back through the gateway, those URLs are restored to their original Forgejo URLs.
 
 use crate::forgejo::{MediaBytesError, Session, climbs, is_ref_name};
+use crate::map::markdown::{MAX_DEPTH, MAX_RENDERED_BYTES, MAX_TABLE_CELLS, table_cells_bound};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use comrak::arena_tree::NodeEdge;
 use comrak::nodes::{AstNode, NodeValue};
@@ -65,16 +66,8 @@ const MAX_ORIGINAL_URL_BYTES: usize = 2048;
 /// Most distinct images rewritten in a single Markdown body.
 const MAX_IMAGES_PER_BODY: usize = 16;
 
-/// Largest Markdown body parsed for image rewriting (64 KiB, matching GitHub's body cap and
-/// `map::markdown::MAX_RENDERED_BYTES`).
-const MAX_REWRITE_BODY_BYTES: usize = 64 * 1024;
-
-/// Sparse-table cell ceiling matching `map::markdown`: past this many possible cells, tables are
-/// disabled before comrak parses so a tiny body cannot explode the arena.
-const MAX_TABLE_CELLS: usize = 20_000;
-
-/// Maximum AST depth walked when scanning for images; deeper subtrees are skipped iteratively.
-const MAX_DEPTH: usize = 64;
+/// Largest Markdown body parsed for image rewriting: the size `map::markdown` still renders.
+const MAX_REWRITE_BODY_BYTES: usize = MAX_RENDERED_BYTES;
 
 /// Concurrent upstream image fetches per body.
 const MEDIA_FETCH_CONCURRENCY: usize = 4;
@@ -809,17 +802,6 @@ fn apply_edits(body: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     }
     out.push_str(&body[cursor..]);
     out
-}
-
-/// At most how many cells the body's tables could hold, filled-out rows included.
-fn table_cells_bound(body: &str) -> usize {
-    let lines = body.lines().count();
-    let widest = body
-        .lines()
-        .map(|line| line.matches('|').count())
-        .max()
-        .unwrap_or(0);
-    (widest + 1).saturating_mul(lines)
 }
 
 /// Parses `body` as GFM and collects exact byte spans of Forgejo-hosted image URLs in inline
