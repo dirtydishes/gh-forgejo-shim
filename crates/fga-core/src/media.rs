@@ -1309,12 +1309,25 @@ fn parse_forge_media_url(
         _ => return None,
     };
 
-    let fragment = parsed.fragment().map(str::to_owned);
-    // Keep the exact author-written URL (minus `#fragment`) for restoring on edit.
-    let original_without_fragment = raw_in_body
-        .split_once('#')
-        .map_or(raw_in_body, |(before, _)| before)
-        .to_owned();
+    // Keep the exact author-written URL, minus any `#fragment`, for restoring on edit. The
+    // fragment is copied back after the capability URL, so it must read the same in every
+    // context: keep only a plain one that is the URL's sole `#`. A `#` can also belong to a
+    // character reference such as `&#39;`, so with no parsed fragment nothing is split off.
+    let (original_without_fragment, fragment) = match parsed.fragment() {
+        None => (raw_in_body.to_owned(), None),
+        Some(parsed_fragment) => {
+            let (before, raw_fragment) = raw_in_body.split_once('#')?;
+            if raw_fragment != parsed_fragment
+                || raw_fragment.is_empty()
+                || !raw_fragment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+            {
+                return None;
+            }
+            (before.to_owned(), Some(raw_fragment.to_owned()))
+        }
+    };
 
     Some((target, original_without_fragment, fragment))
 }
@@ -1787,5 +1800,37 @@ mod tests {
             store.get_for_user(user, &target, orig, now),
             UserLookup::Hit(ref t) if t == &token
         ));
+    }
+
+    #[test]
+    fn only_plain_fragments_are_carried_and_character_references_are_never_split() {
+        let base = public();
+        // A fragment that would end the Markdown destination or the HTML attribute early is
+        // never copied after a capability URL: the image is left alone.
+        let md = r"![a](https://forge.test/o/r/raw/branch/main/a.png#x\))";
+        assert!(extract_image_spans(md, &base).is_empty());
+        let html =
+            "<img src='https://forge.test/api/v1/repos/o/r/raw/a.png#&#39;/onerror=alert(1)//'>";
+        assert!(extract_image_spans(html, &base).is_empty());
+
+        // A `#` inside a character reference isn't a fragment: the whole URL is restored.
+        let entity = r#"<img src="https://forge.test/o/r/raw/branch/main/a.png?x=&#39;">"#;
+        let spans = extract_image_spans(entity, &base);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            spans[0].original_without_fragment,
+            "https://forge.test/o/r/raw/branch/main/a.png?x=&#39;"
+        );
+        assert_eq!(spans[0].fragment, None);
+
+        // A plain fragment is kept.
+        let plain = "![a](https://forge.test/o/r/raw/branch/main/a.png#gh-dark-mode-only)";
+        let spans = extract_image_spans(plain, &base);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            spans[0].original_without_fragment,
+            "https://forge.test/o/r/raw/branch/main/a.png"
+        );
+        assert_eq!(spans[0].fragment.as_deref(), Some("gh-dark-mode-only"));
     }
 }
