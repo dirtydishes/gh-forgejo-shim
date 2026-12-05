@@ -20,7 +20,7 @@ use comrak::{Arena, Options, parse_document};
 use futures_util::stream::{self, StreamExt};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -50,8 +50,17 @@ const NEGATIVE_TTL: Duration = Duration::from_secs(60);
 /// Lifetime of the reverse map used to restore original Forgejo URLs when a PR body is edited.
 const REVERSE_TTL: Duration = Duration::from_secs(24 * 3600);
 
-/// Most reverse-map entries held at once.
-const MAX_REVERSE_ENTRIES: usize = 4096;
+/// Bytes the reverse map may hold, counting each URL plus [`REVERSE_ENTRY_OVERHEAD`] (16 MiB, a
+/// few tens of thousands of typical image URLs). Bounded by bytes rather than entries so a burst
+/// of short URLs never evicts a link a client may still send back in an edit.
+const MAX_REVERSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Rough per-entry cost of a reverse-map entry beyond its URL: keys, timestamps and table slack.
+const REVERSE_ENTRY_OVERHEAD: usize = 128;
+
+/// Longest image URL, as written in the body, that the gateway rewrites. Longer URLs are left
+/// untouched, so a padded query string can't pin memory in the stores.
+const MAX_ORIGINAL_URL_BYTES: usize = 2048;
 
 /// Most distinct images rewritten in a single Markdown body.
 const MAX_IMAGES_PER_BODY: usize = 16;
@@ -116,9 +125,14 @@ struct MediaTarget {
     path: Vec<String>,
 }
 
+/// A user's view of one image as written: token digest, upstream target and the URL's spelling in
+/// the body. Each spelling gets its own capability URL so restoring on edit puts back exactly what
+/// the author wrote.
+type UserKey = ([u8; 32], MediaTarget, String);
+
 struct CacheEntry {
     media: Arc<CachedMedia>,
-    user_key: ([u8; 32], MediaTarget),
+    user_key: UserKey,
     inserted_at: Instant,
     expires_at: Instant,
 }
@@ -145,14 +159,20 @@ enum UserLookup {
 
 struct ReverseEntry {
     original_url: String,
-    inserted_at: Instant,
     expires_at: Instant,
+}
+
+fn reverse_cost(original_url: &str) -> usize {
+    original_url.len() + REVERSE_ENTRY_OVERHEAD
 }
 
 struct StoreInner {
     by_token_hash: HashMap<[u8; 32], CacheEntry>,
-    by_user_target: HashMap<([u8; 32], MediaTarget), UserTargetEntry>,
+    by_user_target: HashMap<UserKey, UserTargetEntry>,
     reverse: HashMap<([u8; 32], [u8; 32]), ReverseEntry>,
+    /// Reverse keys in insertion order; every entry shares one TTL, so this is also expiry order.
+    reverse_order: VecDeque<([u8; 32], [u8; 32])>,
+    reverse_bytes: usize,
     total_bytes: usize,
 }
 
@@ -162,6 +182,8 @@ impl StoreInner {
             by_token_hash: HashMap::new(),
             by_user_target: HashMap::new(),
             reverse: HashMap::new(),
+            reverse_order: VecDeque::new(),
+            reverse_bytes: 0,
             total_bytes: 0,
         }
     }
@@ -178,7 +200,24 @@ impl StoreInner {
         }
         self.by_user_target
             .retain(|_, entry| now < entry.expires_at);
-        self.reverse.retain(|_, entry| now < entry.expires_at);
+        while let Some(key) = self.reverse_order.front()
+            && self
+                .reverse
+                .get(key)
+                .is_none_or(|entry| now >= entry.expires_at)
+        {
+            let key = *key;
+            self.pop_reverse_front(key);
+        }
+    }
+
+    fn pop_reverse_front(&mut self, key: ([u8; 32], [u8; 32])) {
+        self.reverse_order.pop_front();
+        if let Some(removed) = self.reverse.remove(&key) {
+            self.reverse_bytes = self
+                .reverse_bytes
+                .saturating_sub(reverse_cost(&removed.original_url));
+        }
     }
 
     fn remove_entry(&mut self, cap_hash: &[u8; 32]) {
@@ -208,6 +247,8 @@ impl StoreInner {
         true
     }
 
+    /// Records how to restore a freshly issued capability URL. `cap_hash` is new each time, so
+    /// the key is never already present.
     fn insert_reverse(
         &mut self,
         user_hash: [u8; 32],
@@ -215,26 +256,29 @@ impl StoreInner {
         original_url: String,
         now: Instant,
         reverse_ttl: Duration,
+        max_reverse_bytes: usize,
     ) {
         let key = (user_hash, cap_hash);
-        if self.reverse.len() >= MAX_REVERSE_ENTRIES
-            && !self.reverse.contains_key(&key)
-            && let Some(&oldest) = self
-                .reverse
-                .iter()
-                .min_by_key(|(_, entry)| entry.inserted_at)
-                .map(|(k, _)| k)
+        let cost = reverse_cost(&original_url);
+        while self.reverse_bytes + cost > max_reverse_bytes
+            && let Some(&oldest) = self.reverse_order.front()
         {
-            self.reverse.remove(&oldest);
+            self.pop_reverse_front(oldest);
         }
-        self.reverse.insert(
+        if let Some(replaced) = self.reverse.insert(
             key,
             ReverseEntry {
                 original_url,
-                inserted_at: now,
                 expires_at: now + reverse_ttl,
             },
-        );
+        ) {
+            self.reverse_bytes = self
+                .reverse_bytes
+                .saturating_sub(reverse_cost(&replaced.original_url));
+        } else {
+            self.reverse_order.push_back(key);
+        }
+        self.reverse_bytes += cost;
     }
 }
 
@@ -247,6 +291,7 @@ pub struct MediaStore {
     max_image_bytes: usize,
     max_cache_bytes: usize,
     max_cache_entries: usize,
+    max_reverse_bytes: usize,
 }
 
 impl Default for MediaStore {
@@ -264,6 +309,7 @@ impl MediaStore {
             max_image_bytes: MAX_IMAGE_BYTES,
             max_cache_bytes: MAX_CACHE_BYTES,
             max_cache_entries: MAX_CACHE_ENTRIES,
+            max_reverse_bytes: MAX_REVERSE_BYTES,
         }
     }
 
@@ -282,6 +328,7 @@ impl MediaStore {
             max_image_bytes,
             max_cache_bytes,
             max_cache_entries,
+            max_reverse_bytes: MAX_REVERSE_BYTES,
         }
     }
 
@@ -312,10 +359,16 @@ impl MediaStore {
         })
     }
 
-    fn get_for_user(&self, user_hash: [u8; 32], target: &MediaTarget, now: Instant) -> UserLookup {
+    fn get_for_user(
+        &self,
+        user_hash: [u8; 32],
+        target: &MediaTarget,
+        spelling: &str,
+        now: Instant,
+    ) -> UserLookup {
         let mut inner = self.inner.lock().expect("media store lock");
         inner.purge_expired(now);
-        let key = (user_hash, target.clone());
+        let key = (user_hash, target.clone(), spelling.to_owned());
         let Some(existing) = inner.by_user_target.get(&key) else {
             return UserLookup::Miss;
         };
@@ -334,11 +387,24 @@ impl MediaStore {
         }
     }
 
-    fn insert_rejected(&self, user_hash: [u8; 32], target: MediaTarget, now: Instant) {
+    fn insert_rejected(
+        &self,
+        user_hash: [u8; 32],
+        target: MediaTarget,
+        spelling: String,
+        now: Instant,
+    ) {
         let mut inner = self.inner.lock().expect("media store lock");
         inner.purge_expired(now);
         let max_user_entries = self.max_cache_entries.saturating_mul(2).max(16);
-        let user_key = (user_hash, target);
+        let user_key = (user_hash, target, spelling);
+        // A concurrent read may have cached this image while this one failed; keep its live URL.
+        if let Some(existing) = inner.by_user_target.get(&user_key)
+            && let UserTargetState::Cached { cap_token_hash, .. } = &existing.state
+            && inner.by_token_hash.contains_key(cap_token_hash)
+        {
+            return;
+        }
         if inner.by_user_target.len() >= max_user_entries
             && !inner.by_user_target.contains_key(&user_key)
         {
@@ -370,7 +436,7 @@ impl MediaStore {
         user_hash: [u8; 32],
         target: MediaTarget,
         content_type: &'static str,
-        bytes: Vec<u8>,
+        mut bytes: Vec<u8>,
         original_url: String,
         now: Instant,
     ) -> Option<String> {
@@ -378,9 +444,11 @@ impl MediaStore {
         if size > self.max_image_bytes || size > self.max_cache_bytes {
             return None;
         }
+        // The download grew by doubling; drop the slack so the byte cap counts what's held.
+        bytes.shrink_to_fit();
         let mut inner = self.inner.lock().expect("media store lock");
         inner.purge_expired(now);
-        let user_key = (user_hash, target);
+        let user_key = (user_hash, target, original_url.clone());
         // If a concurrent poll for the same user populated this target while we were fetching,
         // keep its token so the URL stays stable.
         if let Some(existing) = inner.by_user_target.get(&user_key)
@@ -433,7 +501,14 @@ impl MediaStore {
                 expires_at,
             },
         );
-        inner.insert_reverse(user_hash, cap_hash, original_url, now, self.reverse_ttl);
+        inner.insert_reverse(
+            user_hash,
+            cap_hash,
+            original_url,
+            now,
+            self.reverse_ttl,
+            self.max_reverse_bytes,
+        );
         Some(token)
     }
 
@@ -460,20 +535,28 @@ impl MediaStore {
 
         let user_hash = session.token_hash();
         let now = Instant::now();
-        let mut resolved: HashMap<MediaTarget, String> = HashMap::new();
+        // Keyed by target and spelling: see [`UserKey`].
+        let mut resolved: HashMap<(MediaTarget, String), String> = HashMap::new();
         let mut to_fetch: Vec<(MediaTarget, String)> = Vec::new();
-        let mut seen_targets: HashSet<MediaTarget> = HashSet::new();
+        let mut seen: HashSet<(MediaTarget, String)> = HashSet::new();
 
         for span in &spans {
-            if !seen_targets.insert(span.target.clone()) {
+            let key = (span.target.clone(), span.original_without_fragment.clone());
+            if seen.contains(&key) {
                 continue;
             }
-            if seen_targets.len() > MAX_IMAGES_PER_BODY {
+            if seen.len() >= MAX_IMAGES_PER_BODY {
                 break;
             }
-            match self.get_for_user(user_hash, &span.target, now) {
+            seen.insert(key.clone());
+            match self.get_for_user(
+                user_hash,
+                &span.target,
+                &span.original_without_fragment,
+                now,
+            ) {
                 UserLookup::Hit(token) => {
-                    resolved.insert(span.target.clone(), token);
+                    resolved.insert(key, token);
                 }
                 UserLookup::Rejected => {}
                 UserLookup::Miss => {
@@ -492,15 +575,15 @@ impl MediaStore {
                     let outcome = match fetch_target(session, &target, max_image_bytes).await {
                         Ok(bytes) => match sniff_image(&bytes) {
                             Some(content_type) => Ok((original_url, content_type, bytes)),
-                            None => Err(true),
+                            None => Err((true, original_url)),
                         },
                         Err(MediaBytesError::ImageTooLarge | MediaBytesError::Rejected) => {
-                            Err(true)
+                            Err((true, original_url))
                         }
                         // Transient upstream errors and per-request media budget exhaustion are
                         // never negatively cached.
                         Err(MediaBytesError::BudgetExhausted | MediaBytesError::Transient) => {
-                            Err(false)
+                            Err((false, original_url))
                         }
                     };
                     (target, outcome)
@@ -519,14 +602,16 @@ impl MediaStore {
                             target.clone(),
                             content_type,
                             bytes,
-                            original_url,
+                            original_url.clone(),
                             inserted_at,
                         ) {
-                            resolved.insert(target, token);
+                            resolved.insert((target, original_url), token);
                         }
                     }
-                    Err(true) => self.insert_rejected(user_hash, target, inserted_at),
-                    Err(false) => {}
+                    Err((true, original_url)) => {
+                        self.insert_rejected(user_hash, target, original_url, inserted_at)
+                    }
+                    Err((false, _)) => {}
                 }
             }
         }
@@ -537,7 +622,7 @@ impl MediaStore {
 
         let mut edits: Vec<(Range<usize>, String)> = Vec::new();
         for span in spans {
-            let Some(token) = resolved.get(&span.target) else {
+            let Some(token) = resolved.get(&(span.target, span.original_without_fragment)) else {
                 continue;
             };
             let replacement = build_media_url(public_url, token, span.fragment.as_deref());
@@ -1138,6 +1223,9 @@ fn parse_forge_media_url(
     raw_in_body: &str,
     public_url: &Url,
 ) -> Option<(MediaTarget, String, Option<String>)> {
+    if candidate.len() > MAX_ORIGINAL_URL_BYTES || raw_in_body.len() > MAX_ORIGINAL_URL_BYTES {
+        return None;
+    }
     let trimmed = candidate.trim();
     if trimmed.is_empty() || trimmed.contains('\\') {
         return None;
@@ -1454,11 +1542,11 @@ mod tests {
             .expect("insert a");
         // Same user reuses token; different user does not see it.
         assert!(matches!(
-            store.get_for_user(user_a, &target, now + Duration::from_secs(10)),
+            store.get_for_user(user_a, &target, orig, now + Duration::from_secs(10)),
             UserLookup::Hit(ref tok) if tok == &tok_a
         ));
         assert!(matches!(
-            store.get_for_user(user_b, &target, now + Duration::from_secs(10)),
+            store.get_for_user(user_b, &target, orig, now + Duration::from_secs(10)),
             UserLookup::Miss
         ));
 
@@ -1571,5 +1659,151 @@ mod tests {
                 .all(|s| &bq[s.range.clone()] != ">" && !bq[s.range.clone()].contains('>')),
             "must never overwrite blockquote marker"
         );
+    }
+
+    fn png_target(name: &str) -> MediaTarget {
+        MediaTarget {
+            owner: "o".into(),
+            repo: "r".into(),
+            kind: MediaKind::Raw,
+            rev: Some("main".into()),
+            path: vec![name.into()],
+        }
+    }
+
+    #[test]
+    fn overlong_image_urls_are_left_untouched() {
+        let base = public();
+        let padded = format!(
+            "![a](https://forge.test/o/r/raw/branch/main/a.png?pad={})",
+            "A".repeat(MAX_ORIGINAL_URL_BYTES)
+        );
+        assert!(extract_image_spans(&padded, &base).is_empty());
+        let html = format!(
+            r#"<img src="https://forge.test/o/r/raw/branch/main/a.png?pad={}">"#,
+            "A".repeat(MAX_ORIGINAL_URL_BYTES)
+        );
+        assert!(extract_image_spans(&html, &base).is_empty());
+    }
+
+    #[test]
+    fn reverse_map_is_bounded_by_bytes_and_drops_oldest_first() {
+        let mut store = MediaStore::with_limits(
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+            1024,
+            1024,
+            64,
+        );
+        store.max_reverse_bytes = 3 * reverse_cost("https://forge.test/o/r/raw/branch/main/0.png");
+        let now = Instant::now();
+        let user = [7u8; 32];
+        let base = public();
+        let mut tokens = Vec::new();
+        for i in 0..4 {
+            let orig = format!("https://forge.test/o/r/raw/branch/main/{i}.png");
+            let token = store
+                .insert_for_user(
+                    user,
+                    png_target(&format!("{i}.png")),
+                    "image/png",
+                    PNG_BYTES.to_vec(),
+                    orig,
+                    now + Duration::from_secs(i),
+                )
+                .expect("insert");
+            tokens.push(token);
+        }
+        {
+            let inner = store.inner.lock().unwrap();
+            assert_eq!(inner.reverse.len(), 3);
+            assert_eq!(inner.reverse_order.len(), 3);
+            assert!(inner.reverse_bytes <= store.max_reverse_bytes);
+        }
+        let at = now + Duration::from_secs(10);
+        let first = build_media_url(&base, &tokens[0], None);
+        assert_eq!(store.restore_markdown_at(&first, user, &base, at), first);
+        let last = build_media_url(&base, &tokens[3], None);
+        assert_eq!(
+            store.restore_markdown_at(&last, user, &base, at),
+            "https://forge.test/o/r/raw/branch/main/3.png"
+        );
+
+        // Expired entries leave the map and give back their bytes.
+        let later = now + Duration::from_secs(400);
+        assert_eq!(store.restore_markdown_at(&last, user, &base, later), last);
+        let inner = store.inner.lock().unwrap();
+        assert!(inner.reverse.is_empty());
+        assert!(inner.reverse_order.is_empty());
+        assert_eq!(inner.reverse_bytes, 0);
+    }
+
+    #[test]
+    fn each_spelling_of_an_image_restores_to_itself() {
+        let store = MediaStore::new();
+        let now = Instant::now();
+        let user = [3u8; 32];
+        let base = public();
+        let target = png_target("my pic.png");
+        let angle = "<https://forge.test/o/r/raw/branch/main/my pic.png>";
+        let escaped = "https://forge.test/o/r/raw/branch/main/my%20pic.png";
+        let tok_angle = store
+            .insert_for_user(
+                user,
+                target.clone(),
+                "image/png",
+                PNG_BYTES.to_vec(),
+                angle.into(),
+                now,
+            )
+            .expect("angle");
+        assert!(matches!(
+            store.get_for_user(user, &target, escaped, now),
+            UserLookup::Miss
+        ));
+        let tok_escaped = store
+            .insert_for_user(
+                user,
+                target,
+                "image/png",
+                PNG_BYTES.to_vec(),
+                escaped.into(),
+                now,
+            )
+            .expect("escaped");
+        assert_ne!(tok_angle, tok_escaped);
+        let body = format!(
+            "![a]({}) ![b]({})",
+            build_media_url(&base, &tok_angle, None),
+            build_media_url(&base, &tok_escaped, None)
+        );
+        assert_eq!(
+            store.restore_markdown_at(&body, user, &base, now),
+            format!("![a]({angle}) ![b]({escaped})")
+        );
+    }
+
+    #[test]
+    fn a_failed_fetch_never_replaces_a_live_cached_image() {
+        let store = MediaStore::new();
+        let now = Instant::now();
+        let user = [4u8; 32];
+        let target = png_target("a.png");
+        let orig = "https://forge.test/o/r/raw/branch/main/a.png";
+        let token = store
+            .insert_for_user(
+                user,
+                target.clone(),
+                "image/png",
+                PNG_BYTES.to_vec(),
+                orig.into(),
+                now,
+            )
+            .expect("insert");
+        store.insert_rejected(user, target.clone(), orig.into(), now);
+        assert!(matches!(
+            store.get_for_user(user, &target, orig, now),
+            UserLookup::Hit(ref t) if t == &token
+        ));
     }
 }
