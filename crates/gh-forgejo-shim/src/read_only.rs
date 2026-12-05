@@ -2545,7 +2545,10 @@ impl<'a> PullEnricher<'a> {
             pull.clone()
         };
         if self.wants("mergeStateStatus") {
-            let state = merge_state_name(self.merge_state(pull)?);
+            // A read that fails leaves the state unknown rather than failing the command, which
+            // printed the PR before this field was computed.
+            let state =
+                merge_state_name(self.merge_state(pull).unwrap_or(MergeStateStatus::Unknown));
             if let Some(object) = enriched.as_object_mut() {
                 // `normalize_pull` reads it from here, where a forge that computed it would put it.
                 object.insert("merge_state_status".to_string(), json!(state));
@@ -3029,6 +3032,8 @@ mod tests {
         branch_summary: Option<Value>,
         /// Whether the base has commits the head lacks.
         behind: bool,
+        /// Whether reading the head's statuses fails, as when the API can't be reached.
+        statuses_fail: bool,
         reviews: Vec<Value>,
         /// Each merge-state read, by route, so tests can see which reads a command made.
         merge_reads: RefCell<Vec<&'static str>>,
@@ -3068,6 +3073,7 @@ mod tests {
                 protections_forbidden: false,
                 branch_summary: None,
                 behind: false,
+                statuses_fail: false,
                 reviews: Vec::new(),
                 merge_reads: RefCell::new(Vec::new()),
                 files: vec![
@@ -3200,6 +3206,9 @@ mod tests {
             self.read(repo);
             self.merge_reads.borrow_mut().push("statuses");
             assert_eq!(sha, "abc123");
+            if self.statuses_fail {
+                return Err(ForgejoError::new("Forgejo API request failed: timed out"));
+            }
             Ok(self.check_statuses.clone())
         }
 
@@ -4407,6 +4416,26 @@ mod tests {
 
         assert_eq!(merge_state_of(&client), "UNKNOWN");
         assert!(client.merge_reads.borrow().is_empty());
+    }
+
+    #[test]
+    fn pr_view_keeps_its_json_and_reports_unknown_when_a_merge_state_read_fails() {
+        let client = FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            statuses_fail: true,
+            ..FakeApi::default()
+        };
+
+        let (code, stdout, stderr) = run_fake(
+            &["pr", "view", "8", "--json", "number,mergeStateStatus"],
+            &client,
+            Some("token"),
+            None,
+        );
+
+        assert_eq!(code, 0, "{stderr}");
+        let view: Value = serde_json::from_str(&stdout).expect("JSON output");
+        assert_eq!(view, json!({"number": 8, "mergeStateStatus": "UNKNOWN"}));
     }
 
     #[test]
