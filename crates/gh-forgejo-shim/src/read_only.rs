@@ -1,11 +1,15 @@
 //! Read-only Forgejo command handlers for managed `gh` invocations.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use fga_core::forgejo::{named_like_a_ref, CommitStatus, Protection};
+use fga_core::forgejo::{
+    named_like_a_ref, BranchSummary, CommitStatus, Protection, PullRequest, Review,
+};
+use fga_core::map::{self, MergeStateStatus, MergeableState, PullRequestState};
 use serde_json::{json, Value};
 
 use crate::config::{self, EnvMap};
@@ -56,6 +60,19 @@ trait ForgejoApi {
         repo: &ForgejoRepoRef,
         branch: &str,
     ) -> ForgejoResult<Option<Protection>>;
+    fn list_branch_protections(&self, repo: &ForgejoRepoRef) -> ForgejoResult<Vec<Protection>>;
+    fn get_branch_summary(
+        &self,
+        repo: &ForgejoRepoRef,
+        branch: &str,
+    ) -> ForgejoResult<Option<BranchSummary>>;
+    fn head_behind_base(
+        &self,
+        repo: &ForgejoRepoRef,
+        base: &str,
+        head: &str,
+    ) -> ForgejoResult<bool>;
+    fn list_pull_reviews(&self, repo: &ForgejoRepoRef, number: u64) -> ForgejoResult<Vec<Review>>;
     fn get_pull_diff(
         &self,
         repo: &ForgejoRepoRef,
@@ -146,6 +163,31 @@ impl ForgejoApi for ForgejoClient {
         branch: &str,
     ) -> ForgejoResult<Option<Protection>> {
         ForgejoClient::get_branch_protection(self, repo, branch)
+    }
+
+    fn list_branch_protections(&self, repo: &ForgejoRepoRef) -> ForgejoResult<Vec<Protection>> {
+        ForgejoClient::list_branch_protections(self, repo)
+    }
+
+    fn get_branch_summary(
+        &self,
+        repo: &ForgejoRepoRef,
+        branch: &str,
+    ) -> ForgejoResult<Option<BranchSummary>> {
+        ForgejoClient::get_branch_summary(self, repo, branch)
+    }
+
+    fn head_behind_base(
+        &self,
+        repo: &ForgejoRepoRef,
+        base: &str,
+        head: &str,
+    ) -> ForgejoResult<bool> {
+        ForgejoClient::head_behind_base(self, repo, base, head)
+    }
+
+    fn list_pull_reviews(&self, repo: &ForgejoRepoRef, number: u64) -> ForgejoResult<Vec<Review>> {
+        ForgejoClient::list_pull_reviews(self, repo, number)
     }
 
     fn get_pull_diff(
@@ -767,15 +809,11 @@ fn run_list(
     }
     truncate_to_limit(&mut pulls, parsed.limit);
 
+    let enricher = PullEnricher::new(&target_repo, client, &parsed.output.json_fields);
     let normalized = pulls
         .iter()
         .map(|pull| {
-            let enriched = enrich_pull_statuses(
-                &target_repo,
-                client,
-                pull,
-                parsed.output.json_fields.as_slice(),
-            )?;
+            let enriched = enricher.enrich(pull)?;
             Ok(filter_fields(
                 &normalize_pull(&enriched),
                 &parsed.output.json_fields,
@@ -1229,12 +1267,8 @@ fn run_view(
         return Ok(0);
     };
 
-    let enriched = enrich_pull_statuses(
-        &target_repo,
-        client,
-        &pull,
-        parsed.output.json_fields.as_slice(),
-    )?;
+    let enriched =
+        PullEnricher::new(&target_repo, client, &parsed.output.json_fields).enrich(&pull)?;
     let normalized = normalize_pull(&enriched);
     if parsed.web {
         if let Some(url) = normalized.get("url").and_then(Value::as_str) {
@@ -1286,16 +1320,10 @@ fn run_status(
         return Ok(0);
     }
 
+    let enricher = PullEnricher::new(&target_repo, client, &parsed.output.json_fields);
     let enriched = pull
         .as_ref()
-        .map(|pull| {
-            enrich_pull_statuses(
-                &target_repo,
-                client,
-                pull,
-                parsed.output.json_fields.as_slice(),
-            )
-        })
+        .map(|pull| enricher.enrich(pull))
         .transpose()?;
     let status = status_for_current_branch(enriched.as_ref(), &parsed.output.json_fields);
     print_json(&status, &parsed.output, stdout)?;
@@ -2485,17 +2513,159 @@ fn resolve_pull(
         .next())
 }
 
-fn enrich_pull_statuses(
-    repo: &ForgejoRepoRef,
-    client: &dyn ForgejoApi,
-    pull: &Value,
-    fields: &[String],
-) -> Result<Value> {
-    if !fields.iter().any(|field| field == "statusCheckRollup") {
-        return Ok(pull.clone());
+/// Adds to a Forgejo PR the `--json` fields gh reads that Forgejo's PR doesn't carry, and only
+/// those `fields` asks for, since each costs API reads.
+struct PullEnricher<'a> {
+    repo: &'a ForgejoRepoRef,
+    client: &'a dyn ForgejoApi,
+    fields: &'a [String],
+    /// Each base branch's protection, read once per command however many PRs share it.
+    protections: RefCell<HashMap<String, Option<Protection>>>,
+}
+
+impl<'a> PullEnricher<'a> {
+    fn new(repo: &'a ForgejoRepoRef, client: &'a dyn ForgejoApi, fields: &'a [String]) -> Self {
+        Self {
+            repo,
+            client,
+            fields,
+            protections: RefCell::new(HashMap::new()),
+        }
     }
-    let statuses = pull_statuses(repo, client, pull)?;
-    Ok(with_status_check_rollup_for_repo(pull, &statuses, repo))
+
+    fn wants(&self, field: &str) -> bool {
+        self.fields.iter().any(|wanted| wanted == field)
+    }
+
+    fn enrich(&self, pull: &Value) -> Result<Value> {
+        let mut enriched = if self.wants("statusCheckRollup") {
+            let statuses = pull_statuses(self.repo, self.client, pull)?;
+            with_status_check_rollup_for_repo(pull, &statuses, self.repo)
+        } else {
+            pull.clone()
+        };
+        if self.wants("mergeStateStatus") {
+            // A read that fails leaves the state unknown rather than failing the command, which
+            // printed the PR before this field was computed.
+            let state =
+                merge_state_name(self.merge_state(pull).unwrap_or(MergeStateStatus::Unknown));
+            if let Some(object) = enriched.as_object_mut() {
+                // `normalize_pull` reads it from here, where a forge that computed it would put it.
+                object.insert("merge_state_status".to_string(), json!(state));
+            }
+        }
+        Ok(enriched)
+    }
+
+    /// The gateway's `PullRequest.mergeStateStatus` (`fga_core::graphql::pulls`): the same
+    /// reads, decided by the same [`map::merge_state`].
+    fn merge_state(&self, pull: &Value) -> Result<MergeStateStatus> {
+        // A forge whose PR lacks a field the gateway's type needs gets UNKNOWN, as before this
+        // was computed, rather than failing the whole command.
+        let Ok(source) = serde_json::from_value::<PullRequest>(pull.clone()) else {
+            return Ok(MergeStateStatus::Unknown);
+        };
+        let mergeability = map::mergeable(&source);
+        // `merge_state` settles a PR that isn't open and mergeable from the PR alone, so the
+        // reads below would go unused.
+        if map::state(&source) != PullRequestState::Open
+            || mergeability != MergeableState::Mergeable
+        {
+            return Ok(map::merge_state(
+                &source,
+                mergeability,
+                &[],
+                None,
+                None,
+                false,
+            ));
+        }
+        let statuses = self
+            .client
+            .list_check_statuses(self.repo, &source.head.sha)?;
+        let public = format!("https://{}/", self.repo.host)
+            .parse::<reqwest::Url>()
+            .map_err(|error| ShimError::new(format!("invalid Forgejo public URL: {error}")))?;
+        let checks = map::checks(&statuses, &self.repo.owner, &self.repo.repo, &public);
+        let protection = self.protection(&source.base.ref_name)?;
+        let behind = match &protection {
+            Some(p) if p.block_on_outdated_branch => {
+                self.client
+                    .head_behind_base(self.repo, &source.base.sha, &source.head.sha)?
+            }
+            _ => false,
+        };
+        let decision = match protection.as_ref().filter(|p| p.gates_reviews()) {
+            Some(p) => {
+                let number = u64::try_from(source.number)
+                    .map_err(|_| ShimError::new("invalid Forgejo pull request number"))?;
+                let reviews = self.client.list_pull_reviews(self.repo, number)?;
+                map::review_decision(&reviews, Some(p))
+            }
+            None => None,
+        };
+        Ok(map::merge_state(
+            &source,
+            mergeability,
+            &checks,
+            protection.as_ref(),
+            decision,
+            behind,
+        ))
+    }
+
+    /// The gateway's `Session::protection`: a repository admin reads the rule itself; anyone
+    /// else, or an admin whose token can't use admin rights, gets the branch's summary, which
+    /// leaves some flags unknown (`Protection::partial`).
+    fn protection(&self, branch: &str) -> Result<Option<Protection>> {
+        if let Some(protection) = self.protections.borrow().get(branch) {
+            return Ok(protection.clone());
+        }
+        let admin = self
+            .client
+            .get_repo(self.repo)?
+            .pointer("/permissions/admin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let rules = if admin {
+            match self.client.list_branch_protections(self.repo) {
+                Ok(rules) => Some(rules),
+                // A token without admin rights, or without the scope, falls back like a reader.
+                Err(error) if error.status() == Some(403) => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+        let protection = match rules {
+            Some(rules) => Protection::for_branch(rules, branch),
+            // A base branch the forge can't find has no rule anyone can read, so the state stays
+            // unknown rather than reading as unprotected.
+            None => self
+                .client
+                .get_branch_summary(self.repo, branch)?
+                .ok_or_else(|| ShimError::new(format!("base branch {branch} not found")))?
+                .protection(),
+        };
+        self.protections
+            .borrow_mut()
+            .insert(branch.to_string(), protection.clone());
+        Ok(protection)
+    }
+}
+
+/// gh's name for a merge state.
+fn merge_state_name(state: MergeStateStatus) -> &'static str {
+    match state {
+        MergeStateStatus::Behind => "BEHIND",
+        MergeStateStatus::Blocked => "BLOCKED",
+        MergeStateStatus::Clean => "CLEAN",
+        MergeStateStatus::Dirty => "DIRTY",
+        MergeStateStatus::Draft => "DRAFT",
+        MergeStateStatus::HasHooks => "HAS_HOOKS",
+        MergeStateStatus::Unknown => "UNKNOWN",
+        MergeStateStatus::Unstable => "UNSTABLE",
+    }
 }
 
 fn pull_statuses(
@@ -2858,6 +3028,20 @@ mod tests {
         check_statuses: Vec<CommitStatus>,
         protection: Option<Protection>,
         protection_branches: RefCell<Vec<String>>,
+        /// Whether `/branch_protections` refuses the token, as for a token that can't use admin
+        /// rights.
+        protections_forbidden: bool,
+        /// `GET /branches/{name}` for the PR's base, as a reader sees it; `None` is a 404.
+        branch_summary: Option<Value>,
+        /// Whether the base has commits the head lacks.
+        behind: bool,
+        /// Whether the forge can't make the compare.
+        compare_fails: bool,
+        /// Whether reading the head's statuses fails, as when the API can't be reached.
+        statuses_fail: bool,
+        reviews: Vec<Value>,
+        /// Each merge-state read, by route, so tests can see which reads a command made.
+        merge_reads: RefCell<Vec<&'static str>>,
         files: Vec<Value>,
         repo: Value,
         user: Value,
@@ -2891,6 +3075,13 @@ mod tests {
                 check_statuses: Vec::new(),
                 protection: None,
                 protection_branches: RefCell::new(Vec::new()),
+                protections_forbidden: false,
+                branch_summary: None,
+                behind: false,
+                compare_fails: false,
+                statuses_fail: false,
+                reviews: Vec::new(),
+                merge_reads: RefCell::new(Vec::new()),
                 files: vec![
                     json!({"filename": "README.md"}),
                     json!({"filename": "generated/output.txt"}),
@@ -2935,6 +3126,7 @@ mod tests {
         }
 
         fn get_repo(&self, _repo: &ForgejoRepoRef) -> ForgejoResult<Value> {
+            self.merge_reads.borrow_mut().push("repo");
             Ok(self.repo.clone())
         }
 
@@ -3018,7 +3210,11 @@ mod tests {
             sha: &str,
         ) -> ForgejoResult<Vec<CommitStatus>> {
             self.read(repo);
+            self.merge_reads.borrow_mut().push("statuses");
             assert_eq!(sha, "abc123");
+            if self.statuses_fail {
+                return Err(ForgejoError::new("Forgejo API request failed: timed out"));
+            }
             Ok(self.check_statuses.clone())
         }
 
@@ -3031,6 +3227,64 @@ mod tests {
                 .borrow_mut()
                 .push(branch.to_string());
             Ok(self.protection.clone())
+        }
+
+        fn list_branch_protections(
+            &self,
+            _repo: &ForgejoRepoRef,
+        ) -> ForgejoResult<Vec<Protection>> {
+            self.merge_reads.borrow_mut().push("branch_protections");
+            if self.protections_forbidden {
+                return Err(ForgejoError::http(
+                    403,
+                    "Forgejo API returned HTTP 403: forbidden",
+                ));
+            }
+            Ok(self.protection.clone().into_iter().collect())
+        }
+
+        fn get_branch_summary(
+            &self,
+            _repo: &ForgejoRepoRef,
+            branch: &str,
+        ) -> ForgejoResult<Option<BranchSummary>> {
+            self.merge_reads.borrow_mut().push("branches");
+            assert_eq!(branch, "main");
+            Ok(self
+                .branch_summary
+                .clone()
+                .map(|summary| serde_json::from_value(summary).expect("valid branch summary")))
+        }
+
+        fn head_behind_base(
+            &self,
+            _repo: &ForgejoRepoRef,
+            base: &str,
+            head: &str,
+        ) -> ForgejoResult<bool> {
+            self.merge_reads.borrow_mut().push("compare");
+            assert_eq!((base, head), ("def456", "abc123"));
+            if self.compare_fails {
+                return Err(ForgejoError::http(
+                    404,
+                    "Forgejo API returned HTTP 404: not found",
+                ));
+            }
+            Ok(self.behind)
+        }
+
+        fn list_pull_reviews(
+            &self,
+            _repo: &ForgejoRepoRef,
+            number: u64,
+        ) -> ForgejoResult<Vec<Review>> {
+            self.merge_reads.borrow_mut().push("reviews");
+            assert_eq!(number, 8);
+            Ok(self
+                .reviews
+                .iter()
+                .map(|review| serde_json::from_value(review.clone()).expect("valid review"))
+                .collect())
         }
 
         fn get_pull_diff(
@@ -3947,6 +4201,300 @@ mod tests {
             "created_at":"2026-06-01T00:00:00Z", "updated_at":"2026-06-01T00:01:00Z"
         }))
         .expect("valid status")
+    }
+
+    /// An open PR #8 as Forgejo's API returns it. Its merge fields are `mergeable`, `merged`,
+    /// `merged_at`, `merged_by`, `merge_base` and `merge_commit_sha`: no `merge_state_status`.
+    fn forgejo_pull(mergeable: bool) -> Value {
+        json!({
+            "id": 108,
+            "number": 8,
+            "title": "Ship it",
+            "body": "",
+            "state": "open",
+            "draft": false,
+            "merged": false,
+            "merged_at": null,
+            "merged_by": null,
+            "mergeable": mergeable,
+            "merge_base": "def456",
+            "merge_commit_sha": null,
+            "html_url": "https://git.example.com/owner/repo/pulls/8",
+            "user": {
+                "id": 1,
+                "login": "alice",
+                "full_name": "Alice Example",
+                "avatar_url": "https://git.example.com/avatars/1",
+            },
+            "head": {"label": "feature", "ref": "feature", "sha": "abc123", "repo": null},
+            "base": {"label": "main", "ref": "main", "sha": "def456", "repo": null},
+        })
+    }
+
+    fn merge_state_of(client: &FakeApi) -> Value {
+        let (code, stdout, stderr) = run_fake(
+            &["pr", "view", "8", "--json", "mergeable,mergeStateStatus"],
+            client,
+            Some("token"),
+            None,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        let view: Value = serde_json::from_str(&stdout).expect("JSON output");
+        view["mergeStateStatus"].clone()
+    }
+
+    #[test]
+    fn pr_view_reports_clean_for_a_mergeable_pr_with_passing_checks() {
+        let client = FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            check_statuses: vec![check_status("success")],
+            branch_summary: Some(json!({"name": "main", "protected": false})),
+            ..FakeApi::default()
+        };
+
+        assert_eq!(merge_state_of(&client), "CLEAN");
+    }
+
+    /// The fake repository as its admin sees it, so the wrapper reads the protection rules.
+    fn as_admin(mut client: FakeApi) -> FakeApi {
+        client.repo["permissions"]["admin"] = json!(true);
+        client
+    }
+
+    fn main_rule(rule: Protection) -> Option<Protection> {
+        Some(Protection {
+            rule_name: "main".to_string(),
+            ..rule
+        })
+    }
+
+    #[test]
+    fn pr_view_merge_state_needs_no_further_reads_for_a_pr_forgejo_cannot_merge() {
+        let client = FakeApi {
+            pulls: vec![forgejo_pull(false)],
+            ..FakeApi::default()
+        };
+
+        // Forgejo reports `mergeable: false` while it is still checking, too, so the gateway
+        // reads it as UNKNOWN rather than DIRTY.
+        assert_eq!(merge_state_of(&client), "UNKNOWN");
+        assert!(client.merge_reads.borrow().is_empty());
+    }
+
+    #[test]
+    fn pr_view_reports_blocked_when_a_required_check_fails() {
+        let client = as_admin(FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            check_statuses: vec![check_status("failure")],
+            protection: main_rule(Protection {
+                enable_status_check: true,
+                status_check_contexts: vec!["ci / *".to_string()],
+                ..Protection::default()
+            }),
+            ..FakeApi::default()
+        });
+
+        assert_eq!(merge_state_of(&client), "BLOCKED");
+        assert_eq!(
+            *client.merge_reads.borrow(),
+            ["statuses", "repo", "branch_protections"]
+        );
+    }
+
+    #[test]
+    fn pr_view_reports_blocked_while_required_approvals_are_missing() {
+        let client = as_admin(FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            check_statuses: vec![check_status("success")],
+            protection: main_rule(Protection {
+                required_approvals: 1,
+                ..Protection::default()
+            }),
+            ..FakeApi::default()
+        });
+
+        assert_eq!(merge_state_of(&client), "BLOCKED");
+        assert_eq!(
+            *client.merge_reads.borrow(),
+            ["statuses", "repo", "branch_protections", "reviews"]
+        );
+    }
+
+    #[test]
+    fn pr_view_reports_behind_when_the_rule_blocks_an_outdated_branch() {
+        let client = as_admin(FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            check_statuses: vec![check_status("success")],
+            protection: main_rule(Protection {
+                block_on_outdated_branch: true,
+                ..Protection::default()
+            }),
+            behind: true,
+            ..FakeApi::default()
+        });
+
+        assert_eq!(merge_state_of(&client), "BEHIND");
+        assert_eq!(
+            *client.merge_reads.borrow(),
+            ["statuses", "repo", "branch_protections", "compare"]
+        );
+    }
+
+    #[test]
+    fn pr_view_reports_unstable_when_an_optional_check_is_pending() {
+        let client = FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            check_statuses: vec![check_status("pending")],
+            branch_summary: Some(json!({"name": "main", "protected": false})),
+            ..FakeApi::default()
+        };
+
+        assert_eq!(merge_state_of(&client), "UNSTABLE");
+    }
+
+    #[test]
+    fn pr_view_reports_unknown_when_a_reader_sees_only_the_rule_summary() {
+        // The summary omits the review and outdated-branch flags, so a rule that looks satisfied
+        // may still block the merge.
+        let client = FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            check_statuses: vec![check_status("success")],
+            branch_summary: Some(json!({"name": "main", "protected": true})),
+            ..FakeApi::default()
+        };
+
+        assert_eq!(merge_state_of(&client), "UNKNOWN");
+        assert_eq!(
+            *client.merge_reads.borrow(),
+            ["statuses", "repo", "branches"]
+        );
+    }
+
+    #[test]
+    fn pr_view_falls_back_to_the_summary_when_the_token_cannot_use_admin_rights() {
+        let client = as_admin(FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            check_statuses: vec![check_status("success")],
+            protections_forbidden: true,
+            branch_summary: Some(json!({"name": "main", "protected": false})),
+            ..FakeApi::default()
+        });
+
+        assert_eq!(merge_state_of(&client), "CLEAN");
+        assert_eq!(
+            *client.merge_reads.borrow(),
+            ["statuses", "repo", "branch_protections", "branches"]
+        );
+    }
+
+    #[test]
+    fn pr_list_reports_each_merge_state_and_reads_a_shared_base_rule_once() {
+        let client = as_admin(FakeApi {
+            pulls: vec![forgejo_pull(true), forgejo_pull(true)],
+            check_statuses: vec![check_status("success")],
+            protection: main_rule(Protection::default()),
+            ..FakeApi::default()
+        });
+
+        let (code, stdout, stderr) = run_fake(
+            &["pr", "list", "--json", "number,mergeStateStatus"],
+            &client,
+            Some("token"),
+            None,
+        );
+
+        assert_eq!(code, 0, "{stderr}");
+        let list: Value = serde_json::from_str(&stdout).expect("JSON output");
+        assert_eq!(
+            list,
+            json!([
+                {"number": 8, "mergeStateStatus": "CLEAN"},
+                {"number": 8, "mergeStateStatus": "CLEAN"},
+            ])
+        );
+        assert_eq!(
+            *client.merge_reads.borrow(),
+            ["statuses", "repo", "branch_protections", "statuses"]
+        );
+    }
+
+    #[test]
+    fn pr_view_reports_unknown_for_a_pr_missing_fields_the_merge_state_needs() {
+        let mut pull = forgejo_pull(true);
+        pull.as_object_mut().expect("object").remove("head");
+        let client = FakeApi {
+            pulls: vec![pull],
+            ..FakeApi::default()
+        };
+
+        assert_eq!(merge_state_of(&client), "UNKNOWN");
+        assert!(client.merge_reads.borrow().is_empty());
+    }
+
+    #[test]
+    fn pr_view_keeps_its_json_and_reports_unknown_when_a_merge_state_read_fails() {
+        let client = FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            statuses_fail: true,
+            ..FakeApi::default()
+        };
+
+        let (code, stdout, stderr) = run_fake(
+            &["pr", "view", "8", "--json", "number,mergeStateStatus"],
+            &client,
+            Some("token"),
+            None,
+        );
+
+        assert_eq!(code, 0, "{stderr}");
+        let view: Value = serde_json::from_str(&stdout).expect("JSON output");
+        assert_eq!(view, json!({"number": 8, "mergeStateStatus": "UNKNOWN"}));
+    }
+
+    #[test]
+    fn pr_view_reports_unknown_when_the_base_branch_is_missing() {
+        let client = FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            check_statuses: vec![check_status("success")],
+            branch_summary: None,
+            ..FakeApi::default()
+        };
+
+        assert_eq!(merge_state_of(&client), "UNKNOWN");
+    }
+
+    #[test]
+    fn pr_view_reports_unknown_when_the_forge_cannot_compare_head_and_base() {
+        let client = as_admin(FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            check_statuses: vec![check_status("success")],
+            protection: main_rule(Protection {
+                block_on_outdated_branch: true,
+                ..Protection::default()
+            }),
+            compare_fails: true,
+            ..FakeApi::default()
+        });
+
+        assert_eq!(merge_state_of(&client), "UNKNOWN");
+    }
+
+    #[test]
+    fn pr_view_without_merge_state_makes_none_of_its_reads() {
+        let client = FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            ..FakeApi::default()
+        };
+
+        let (code, _stdout, stderr) = run_fake(
+            &["pr", "view", "8", "--json", "number,mergeable"],
+            &client,
+            Some("token"),
+            None,
+        );
+
+        assert_eq!(code, 0, "{stderr}");
+        assert!(client.merge_reads.borrow().is_empty());
     }
 
     #[test]
