@@ -23,7 +23,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use url::Url;
@@ -72,6 +75,10 @@ const MAX_REWRITE_BODY_BYTES: usize = MAX_RENDERED_BYTES;
 /// Concurrent upstream image fetches per body.
 const MEDIA_FETCH_CONCURRENCY: usize = 4;
 
+/// Concurrent upstream image fetches across the gateway, so downloads in flight hold at most this
+/// many times [`MAX_IMAGE_BYTES`] however many reads arrive at once.
+const MAX_UPSTREAM_FETCHES: usize = 8;
+
 /// Per-image upstream fetch timeout (bounded further by the request's remaining deadline).
 const MEDIA_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -83,6 +90,15 @@ const TOKEN_ENCODED_LEN: usize = 43;
 pub struct CachedMedia {
     pub content_type: &'static str,
     pub bytes: Vec<u8>,
+    /// The store's count of image bytes in memory, which this buffer leaves only when its last
+    /// holder lets go: the cache, or a response still being read after eviction.
+    resident: Arc<AtomicUsize>,
+}
+
+impl Drop for CachedMedia {
+    fn drop(&mut self) {
+        self.resident.fetch_sub(self.bytes.len(), Ordering::Relaxed);
+    }
 }
 
 /// A live cache hit returned to the HTTP handler.
@@ -167,7 +183,8 @@ struct StoreInner {
     /// Reverse keys in insertion order; every entry shares one TTL, so this is also expiry order.
     reverse_order: VecDeque<([u8; 32], [u8; 32])>,
     reverse_bytes: usize,
-    total_bytes: usize,
+    /// Image bytes in memory, cached or still held by a response: see [`CachedMedia`].
+    resident: Arc<AtomicUsize>,
 }
 
 impl StoreInner {
@@ -178,7 +195,7 @@ impl StoreInner {
             reverse: HashMap::new(),
             reverse_order: VecDeque::new(),
             reverse_bytes: 0,
-            total_bytes: 0,
+            resident: Arc::default(),
         }
     }
 
@@ -215,16 +232,16 @@ impl StoreInner {
     }
 
     fn remove_entry(&mut self, cap_hash: &[u8; 32]) {
-        if let Some(removed) = self.by_token_hash.remove(cap_hash) {
-            self.total_bytes = self.total_bytes.saturating_sub(removed.media.bytes.len());
-            if self.by_user_target.get(&removed.user_key).is_some_and(|e| {
+        // Dropping `removed` releases the cache's hold on the buffer (see `CachedMedia`).
+        if let Some(removed) = self.by_token_hash.remove(cap_hash)
+            && self.by_user_target.get(&removed.user_key).is_some_and(|e| {
                 matches!(
                     e.state,
                     UserTargetState::Cached { cap_token_hash, .. } if cap_token_hash == *cap_hash
                 )
-            }) {
-                self.by_user_target.remove(&removed.user_key);
-            }
+            })
+        {
+            self.by_user_target.remove(&removed.user_key);
         }
     }
 
@@ -286,6 +303,7 @@ pub struct MediaStore {
     max_cache_bytes: usize,
     max_cache_entries: usize,
     max_reverse_bytes: usize,
+    fetch_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for MediaStore {
@@ -304,6 +322,7 @@ impl MediaStore {
             max_cache_bytes: MAX_CACHE_BYTES,
             max_cache_entries: MAX_CACHE_ENTRIES,
             max_reverse_bytes: MAX_REVERSE_BYTES,
+            fetch_slots: Arc::new(tokio::sync::Semaphore::new(MAX_UPSTREAM_FETCHES)),
         }
     }
 
@@ -323,6 +342,7 @@ impl MediaStore {
             max_cache_bytes,
             max_cache_entries,
             max_reverse_bytes: MAX_REVERSE_BYTES,
+            fetch_slots: Arc::new(tokio::sync::Semaphore::new(MAX_UPSTREAM_FETCHES)),
         }
     }
 
@@ -487,26 +507,31 @@ impl MediaStore {
         let token = generate_token()?;
         let cap_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
 
+        // Evicting drops the cache's hold on a buffer; one a response is still sending keeps
+        // counting until it ends, so slow readers can't push image memory past the cap.
+        let resident = |inner: &StoreInner| inner.resident.load(Ordering::Relaxed);
         while inner.by_token_hash.len() >= self.max_cache_entries
-            || inner.total_bytes + size > self.max_cache_bytes
+            || resident(&inner) + size > self.max_cache_bytes
         {
             if !inner.evict_oldest() {
                 break;
             }
         }
-        if inner.total_bytes + size > self.max_cache_bytes {
+        if resident(&inner) + size > self.max_cache_bytes {
             return None;
         }
 
         let expires_at = now + self.ttl;
-        inner.total_bytes += size;
+        inner.resident.fetch_add(size, Ordering::Relaxed);
+        let media = Arc::new(CachedMedia {
+            content_type,
+            bytes,
+            resident: Arc::clone(&inner.resident),
+        });
         inner.by_token_hash.insert(
             cap_hash,
             CacheEntry {
-                media: Arc::new(CachedMedia {
-                    content_type,
-                    bytes,
-                }),
+                media,
                 user_key: user_key.clone(),
                 last_used: now,
                 expires_at,
@@ -617,9 +642,21 @@ impl MediaStore {
 
         if !to_fetch.is_empty() {
             let max_image_bytes = self.max_image_bytes;
+            let slots = &self.fetch_slots;
             let fetched = stream::iter(to_fetch.into_iter().map(
                 |(target, original_url)| async move {
-                    let outcome = match fetch_target(session, &target, max_image_bytes).await {
+                    // Waiting for a gateway-wide slot counts against the fetch's own time.
+                    let fetch = async {
+                        let _slot = slots
+                            .acquire()
+                            .await
+                            .map_err(|_| MediaBytesError::Transient)?;
+                        fetch_target(session, &target, max_image_bytes).await
+                    };
+                    let fetched = tokio::time::timeout(MEDIA_FETCH_TIMEOUT, fetch)
+                        .await
+                        .unwrap_or(Err(MediaBytesError::Transient));
+                    let outcome = match fetched {
                         Ok(bytes) => match sniff_image(&bytes) {
                             Some(content_type) => Ok((original_url, content_type, bytes)),
                             None => Err((true, original_url)),
@@ -1652,6 +1689,8 @@ mod tests {
         assert_eq!(hit.media.content_type, "image/png");
         assert_eq!(hit.media.bytes, PNG_BYTES);
         assert_eq!(hit.remaining_secs, 50);
+        // A response that has finished lets go of its buffer.
+        drop(hit);
         assert!(
             store
                 .lookup_at(&tok_a, now + Duration::from_secs(60))
@@ -2026,5 +2065,38 @@ mod tests {
         assert!(store.is_live(&a, at));
         assert!(!store.is_live(&b, at));
         assert!(store.is_live(&c, at));
+    }
+
+    #[test]
+    fn buffers_still_being_served_count_against_the_cap_after_eviction() {
+        // Room for one 16-byte image.
+        let store = MediaStore::with_limits(
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+            1024,
+            24,
+            8,
+        );
+        let now = Instant::now();
+        let user = [6u8; 32];
+        let insert = |name: &str| {
+            store.insert_for_user(
+                user,
+                png_target(name),
+                "image/png",
+                PNG_BYTES.to_vec(),
+                format!("https://forge.test/o/r/raw/branch/main/{name}"),
+                now,
+            )
+        };
+        let a = insert("a.png").expect("a");
+        // A slow reader is still being sent A.
+        let reading = store.lookup_at(&a, now).expect("a is cached");
+        // B would evict A, but A's bytes stay in memory until that reader is done: B isn't cached.
+        assert!(insert("b.png").is_none());
+        drop(reading);
+        assert!(insert("b.png").is_some());
+        let inner = store.inner.lock().unwrap();
+        assert_eq!(inner.resident.load(Ordering::Relaxed), PNG_BYTES.len());
     }
 }
