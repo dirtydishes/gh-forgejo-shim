@@ -126,7 +126,8 @@ type UserKey = ([u8; 32], MediaTarget, String);
 struct CacheEntry {
     media: Arc<CachedMedia>,
     user_key: UserKey,
-    inserted_at: Instant,
+    /// When a read last handed out this entry's URL; eviction drops the least recently used.
+    last_used: Instant,
     expires_at: Instant,
 }
 
@@ -231,7 +232,7 @@ impl StoreInner {
         let Some(&oldest_key) = self
             .by_token_hash
             .iter()
-            .min_by_key(|(_, entry)| entry.inserted_at)
+            .min_by_key(|(_, entry)| entry.last_used)
             .map(|(k, _)| k)
         else {
             return false;
@@ -368,16 +369,31 @@ impl MediaStore {
         if now >= existing.expires_at {
             return UserLookup::Miss;
         }
-        match &existing.state {
+        let (token, cap_hash) = match &existing.state {
             UserTargetState::Cached {
                 capability_token,
                 cap_token_hash,
-            } if inner.by_token_hash.contains_key(cap_token_hash) => {
-                UserLookup::Hit(capability_token.clone())
+            } => (capability_token.clone(), *cap_token_hash),
+            UserTargetState::Rejected => return UserLookup::Rejected,
+        };
+        match inner.by_token_hash.get_mut(&cap_hash) {
+            Some(entry) => {
+                entry.last_used = now;
+                UserLookup::Hit(token)
             }
-            UserTargetState::Rejected => UserLookup::Rejected,
-            UserTargetState::Cached { .. } => UserLookup::Miss,
+            None => UserLookup::Miss,
         }
+    }
+
+    /// Whether `token` still names a cached image. A read checks its links once more before it
+    /// answers, since storing a new image can evict one it found earlier.
+    fn is_live(&self, token: &str, now: Instant) -> bool {
+        let cap_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let inner = self.inner.lock().expect("media store lock");
+        inner
+            .by_token_hash
+            .get(&cap_hash)
+            .is_some_and(|entry| now < entry.expires_at)
     }
 
     fn insert_rejected(
@@ -479,7 +495,7 @@ impl MediaStore {
                     bytes,
                 }),
                 user_key: user_key.clone(),
-                inserted_at: now,
+                last_used: now,
                 expires_at,
             },
         );
@@ -609,6 +625,8 @@ impl MediaStore {
             }
         }
 
+        let now = Instant::now();
+        resolved.retain(|_, token| self.is_live(token, now));
         if resolved.is_empty() {
             return body.to_owned();
         }
@@ -1905,5 +1923,48 @@ mod tests {
         }
         let encoded = "![a](https://forge.test/o/r/raw/branch/main/my%20pic.png)";
         assert_eq!(extract_image_spans(encoded, &base).len(), 1);
+    }
+
+    #[test]
+    fn a_full_cache_evicts_the_least_recently_used_image() {
+        let store = MediaStore::with_limits(
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+            1024,
+            1024,
+            2,
+        );
+        let now = Instant::now();
+        let user = [5u8; 32];
+        let insert = |name: &str, at: u64| {
+            let orig = format!("https://forge.test/o/r/raw/branch/main/{name}");
+            store
+                .insert_for_user(
+                    user,
+                    png_target(name),
+                    "image/png",
+                    PNG_BYTES.to_vec(),
+                    orig,
+                    now + Duration::from_secs(at),
+                )
+                .expect("insert")
+        };
+        let a = insert("a.png", 0);
+        let b = insert("b.png", 1);
+        // A read hands out A again, so B is now the least recently used.
+        assert!(matches!(
+            store.get_for_user(
+                user,
+                &png_target("a.png"),
+                "https://forge.test/o/r/raw/branch/main/a.png",
+                now + Duration::from_secs(2)
+            ),
+            UserLookup::Hit(ref t) if t == &a
+        ));
+        let c = insert("c.png", 3);
+        let at = now + Duration::from_secs(4);
+        assert!(store.is_live(&a, at));
+        assert!(!store.is_live(&b, at));
+        assert!(store.is_live(&c, at));
     }
 }
