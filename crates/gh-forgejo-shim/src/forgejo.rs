@@ -1,7 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use fga_core::forgejo::{CommitStatus, Protection};
+use fga_core::forgejo::{BranchSummary, CommitStatus, Protection, Review};
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION, USER_AGENT};
 use reqwest::redirect::Policy;
@@ -22,17 +22,32 @@ pub type ForgejoResult<T> = std::result::Result<T, ForgejoError>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgejoError {
     message: String,
+    status: Option<u16>,
 }
 
 impl ForgejoError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            status: None,
+        }
+    }
+
+    /// The API's refusal with HTTP `status`.
+    pub fn http(status: u16, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            status: Some(status),
         }
     }
 
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// The HTTP status the API refused the request with, if it answered at all.
+    pub fn status(&self) -> Option<u16> {
+        self.status
     }
 }
 
@@ -530,6 +545,82 @@ impl ForgejoClient {
         }))
     }
 
+    /// Every protection rule on the repository, which only a repository admin may read. Forgejo
+    /// takes no page or limit parameters here and returns every rule at once.
+    pub fn list_branch_protections(&self, repo: &RepoRef) -> ForgejoResult<Vec<Protection>> {
+        let value = self.request_json(
+            Method::GET,
+            format!("{}/branch_protections", self.repo_api_base_url(repo)?),
+            None,
+        )?;
+        serde_json::from_value(value)
+            .map_err(|error| ForgejoError::new(format!("invalid Forgejo response: {error}")))
+    }
+
+    /// The branch as anyone who can read code sees it, with its summary of the effective
+    /// protection rule, or `None` if the branch doesn't exist. The route takes the branch's
+    /// slashes literally.
+    pub fn get_branch_summary(
+        &self,
+        repo: &RepoRef,
+        branch: &str,
+    ) -> ForgejoResult<Option<BranchSummary>> {
+        let path = branch
+            .split('/')
+            .map(path_segment)
+            .collect::<ForgejoResult<Vec<_>>>()?
+            .join("/");
+        let value = match self.request_json(
+            Method::GET,
+            format!("{}/branches/{path}", self.repo_api_base_url(repo)?),
+            None,
+        ) {
+            Ok(value) => value,
+            Err(error) if error.status() == Some(404) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ForgejoError::new(format!("invalid Forgejo response: {error}")))
+    }
+
+    /// Whether `base` has commits that `head` lacks. Forgejo's compare reports no `behind_by`,
+    /// so this compares the other way round and counts the commits, as the gateway does.
+    pub fn head_behind_base(&self, repo: &RepoRef, base: &str, head: &str) -> ForgejoResult<bool> {
+        let reverse = match self.request_json(
+            Method::GET,
+            format!(
+                "{}/compare/{}...{}",
+                self.repo_api_base_url(repo)?,
+                path_segment(head)?,
+                path_segment(base)?
+            ),
+            None,
+        ) {
+            Ok(value) => value,
+            Err(error) if error.status() == Some(404) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        reverse["total_commits"]
+            .as_u64()
+            .map(|commits| commits > 0)
+            .ok_or_else(|| {
+                ForgejoError::new("invalid Forgejo response: compare has no total_commits")
+            })
+    }
+
+    /// Every review on a PR. Forgejo pages reviews before it hides other users' pending ones,
+    /// so a short page proves nothing; without `page` it returns them all.
+    pub fn list_pull_reviews(&self, repo: &RepoRef, number: u64) -> ForgejoResult<Vec<Review>> {
+        let value = self.request_json(
+            Method::GET,
+            format!("{}/pulls/{number}/reviews", self.repo_api_base_url(repo)?),
+            None,
+        )?;
+        serde_json::from_value(value)
+            .map_err(|error| ForgejoError::new(format!("invalid Forgejo response: {error}")))
+    }
+
     fn get_pages<T: DeserializeOwned>(&self, url: String) -> ForgejoResult<Vec<T>> {
         self.get_pages_up_to(url, MAX_PAGES)
     }
@@ -830,10 +921,10 @@ impl ForgejoClient {
 
         if !status.is_success() {
             let message = String::from_utf8_lossy(&response_data);
-            return Err(ForgejoError::new(format!(
-                "Forgejo API returned HTTP {}: {message}",
-                status.as_u16()
-            )));
+            return Err(ForgejoError::http(
+                status.as_u16(),
+                format!("Forgejo API returned HTTP {}: {message}", status.as_u16()),
+            ));
         }
 
         Ok((status, response_data))
