@@ -29,6 +29,9 @@ pub async fn search(
                 .into_iter()
                 .filter(|pr| {
                     query.state.matches_pull(pr)
+                        && query
+                            .merged
+                            .is_none_or(|range| range.contains(pr.merged_at.as_deref()))
                         // Forgejo's `poster` filter does this too; the check keeps a PR-only search
                         // as strict as one the issue list also filtered by author.
                         && query

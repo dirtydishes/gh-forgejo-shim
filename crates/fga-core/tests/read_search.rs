@@ -109,6 +109,62 @@ async fn search_closed_includes_merged_while_repository_closed_excludes_them() {
     task.abort();
 }
 
+/// `gh pr list --state merged --search "merged:>=2026-11-01"` (#375): Forgejo's pull list has no
+/// merge-time filter, so the gateway lists closed PRs and keeps those merged in the range.
+#[tokio::test]
+async fn search_filters_merged_prs_by_merge_time() {
+    let merged_at = |number: i32, at: Option<&str>| {
+        let mut pr = pull(number, at.is_some());
+        pr["merged_at"] = json!(at);
+        pr
+    };
+    let upstream = Router::new()
+        .route("/api/v1/user", get(|| async { Json(user()) }))
+        .route(
+            "/api/v1/repos/o/r/pulls",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                assert_eq!(q["state"], "closed");
+                Json(json!([
+                    merged_at(6, Some("2026-11-20T08:00:00+01:00")),
+                    merged_at(5, Some("2026-11-01T00:30:00+01:00")),
+                    merged_at(4, None),
+                    merged_at(3, Some("2026-11-01T00:00:00Z")),
+                    merged_at(2, Some("2026-10-15T12:00:00Z")),
+                ]))
+            }),
+        );
+    let (session, task) = session(upstream).await;
+    for (query, expected) in [
+        (
+            "is:pr repo:o/r is:merged merged:>=2026-11-01 sort:created-desc",
+            json!([{"number":6},{"number":3}]),
+        ),
+        (
+            "repo:o/r type:pr merged:<2026-11-01",
+            json!([{"number":5},{"number":2}]),
+        ),
+        (
+            "repo:o/r type:pr state:closed merged:2026-11-01..2026-11-19",
+            json!([{"number":3}]),
+        ),
+    ] {
+        let request = format!(
+            "{{ search(type:ISSUE,query:{},first:10) {{ nodes {{ ... on PullRequest {{ number }} }} }} }}",
+            serde_json::to_string(query).unwrap()
+        );
+        let response = graphql::schema()
+            .execute(Request::new(request).data(session.clone()))
+            .await;
+        assert!(response.errors.is_empty(), "{query}: {:?}", response.errors);
+        assert_eq!(
+            response.data.into_json().unwrap(),
+            json!({"search":{"nodes":expected}}),
+            "{query}"
+        );
+    }
+    task.abort();
+}
+
 /// PR web URLs, and URLs under a PR, take GitHub's `/pull/{n}` layout; other web URLs keep
 /// Forgejo's (MAPPING §8).
 #[tokio::test]
