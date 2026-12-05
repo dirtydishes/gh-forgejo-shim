@@ -1044,11 +1044,21 @@ fn shell_quote_for_display(value: &str) -> String {
 }
 
 fn run_server(args: &[String], stdout: &mut dyn Write, runtime: &dyn Runtime) -> Result<i32> {
+    let usage = "usage: gfj server check FORGE";
     let [command, forge] = args else {
-        return Err(ShimError::new("usage: gfj server check FORGE"));
+        return Err(ShimError::new(usage));
     };
     if command != "check" {
-        return Err(ShimError::new("usage: gfj server check FORGE"));
+        return Err(ShimError::new(usage));
+    }
+    // `-h` and `--help` print the usage in the forge's place. No other flag is a forge
+    // address either; `auth login` has refused a flag as its host since #328.
+    if forge == "-h" || forge == "--help" {
+        writeln!(stdout, "{usage}")?;
+        return Ok(0);
+    }
+    if forge.starts_with('-') {
+        return Err(ShimError::new(usage));
     }
     let config_path = config::config_path(runtime.home());
     let config = config::load_config_with_env(Some(&config_path), runtime.env())?;
@@ -2421,6 +2431,62 @@ mod tests {
             output.contains("no stored shim auth for git.example.com"),
             "{output}"
         );
+        fs::remove_dir_all(home).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn server_check_help_prints_usage_not_a_forge() -> Result<()> {
+        let home = temp_root()?;
+        let mut runtime = FakeRuntime::new(home.clone());
+
+        for flag in ["-h", "--help"] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+
+            let code = run_with_runtime(
+                BinaryName::Gfj,
+                os_args(["server", "check", flag]),
+                &mut stdout,
+                &mut stderr,
+                &mut runtime,
+            );
+
+            assert_eq!(code, 0, "{flag}: {}", String::from_utf8_lossy(&stderr));
+            assert!(stderr.is_empty(), "{flag}");
+            assert_eq!(
+                String::from_utf8(stdout).map_err(|error| ShimError::new(error.to_string()))?,
+                "usage: gfj server check FORGE\n",
+                "{flag}"
+            );
+        }
+        fs::remove_dir_all(home).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn server_check_refuses_a_flag_as_the_forge() -> Result<()> {
+        let home = temp_root()?;
+        let mut runtime = FakeRuntime::new(home.clone());
+
+        for flag in ["--for", "-x", "--", "-"] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+
+            let code = run_with_runtime(
+                BinaryName::Gfj,
+                os_args(["server", "check", flag]),
+                &mut stdout,
+                &mut stderr,
+                &mut runtime,
+            );
+
+            assert_eq!(code, 1, "{flag}");
+            assert!(stdout.is_empty(), "{flag}");
+            let error =
+                String::from_utf8(stderr).map_err(|error| ShimError::new(error.to_string()))?;
+            assert!(error.contains("usage: gfj server check FORGE"), "{error}");
+        }
         fs::remove_dir_all(home).ok();
         Ok(())
     }
