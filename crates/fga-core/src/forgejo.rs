@@ -714,7 +714,14 @@ impl Session {
                 .await
                 .map_err(|_| MediaBytesError::Transient)?;
             let status = response.status();
-            if status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN {
+            // A redirect (redirects are off, e.g. LFS served elsewhere) or a client error that a
+            // retry won't change answers the same on the next poll: remember it. Timeouts, rate
+            // limits and server errors may pass, so they're retried.
+            if status.is_redirection()
+                || (status.is_client_error()
+                    && status != StatusCode::REQUEST_TIMEOUT
+                    && status != StatusCode::TOO_MANY_REQUESTS)
+            {
                 return Err(MediaBytesError::Rejected);
             }
             if !status.is_success() {
@@ -1476,6 +1483,14 @@ mod tests {
             .route(
                 "/api/v1/too-big",
                 axum::routing::get(|| async { "1234567890123456" }),
+            )
+            .route(
+                "/api/v1/status/{code}",
+                axum::routing::get(
+                    |axum::extract::Path(code): axum::extract::Path<u16>| async move {
+                        StatusCode::from_u16(code).unwrap()
+                    },
+                ),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1529,6 +1544,26 @@ mod tests {
             Err(MediaBytesError::BudgetExhausted)
         ));
         assert_eq!(session.text(&["ok"], &[]).await.unwrap(), "12345678");
+
+        // Answers a retry won't change are rejected (and so remembered); the rest are transient.
+        for (code, rejected) in [
+            ("401", true),
+            ("302", true),
+            ("410", true),
+            ("404", true),
+            ("408", false),
+            ("429", false),
+            ("503", false),
+        ] {
+            let outcome = session
+                .media_bytes(&["status", code], &[], 10, Duration::from_secs(2))
+                .await;
+            assert_eq!(
+                matches!(outcome, Err(MediaBytesError::Rejected)),
+                rejected,
+                "{code}"
+            );
+        }
         server.abort();
     }
 }
