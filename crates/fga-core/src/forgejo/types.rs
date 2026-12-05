@@ -314,6 +314,23 @@ pub struct BranchSummary {
     pub user_can_merge: bool,
 }
 
+impl BranchSummary {
+    /// The effective rule as far as the summary shows it, or `None` when the branch is
+    /// unprotected. It is `partial`: the flags the summary omits are unknown, not off.
+    pub fn protection(self) -> Option<Protection> {
+        if !self.protected {
+            return None;
+        }
+        Some(Protection {
+            enable_status_check: self.enable_status_check,
+            status_check_contexts: self.status_check_contexts,
+            required_approvals: self.required_approvals,
+            partial: true,
+            ..Protection::default()
+        })
+    }
+}
+
 /// A code comment in a review (`modules/structs/pull_review.go` PullReviewComment).
 #[derive(Clone, Debug, Deserialize)]
 pub struct ReviewComment {
