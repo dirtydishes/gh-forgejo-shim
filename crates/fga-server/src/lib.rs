@@ -28,7 +28,7 @@ use fga_core::{
     forgejo::{Error, Forgejo, Session},
     graphql::{self, GithubSchema},
     map::WipPrefixes,
-    media::{MEDIA_PATH_PREFIX, MediaStore},
+    media::{CachedMedia, MEDIA_PATH_PREFIX, MediaStore},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -301,9 +301,19 @@ async fn media(Extension(host): Extension<Arc<Host>>, Path(token): Path<String>)
                 format!("private, max-age={}, no-transform", reply.remaining_secs),
             ),
         ],
-        reply.media.bytes.clone(),
+        // Every response shares the one cached buffer, so slow readers never hold copies.
+        axum::body::Bytes::from_owner(SharedMedia(reply.media)),
     )
         .into_response()
+}
+
+/// A cached image handed to a response body without copying it.
+struct SharedMedia(Arc<CachedMedia>);
+
+impl AsRef<[u8]> for SharedMedia {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.bytes
+    }
 }
 
 /// gh and ChatGPT link PRs as GitHub does, `/{o}/{r}/pull/{n}`, which Forgejo doesn't serve, so
