@@ -3114,6 +3114,7 @@ mod tests {
         }
 
         fn get_repo(&self, _repo: &ForgejoRepoRef) -> ForgejoResult<Value> {
+            self.merge_reads.borrow_mut().push("repo");
             Ok(self.repo.clone())
         }
 
@@ -3197,6 +3198,7 @@ mod tests {
             sha: &str,
         ) -> ForgejoResult<Vec<CommitStatus>> {
             self.read(repo);
+            self.merge_reads.borrow_mut().push("statuses");
             assert_eq!(sha, "abc123");
             Ok(self.check_statuses.clone())
         }
@@ -4271,7 +4273,10 @@ mod tests {
         });
 
         assert_eq!(merge_state_of(&client), "BLOCKED");
-        assert_eq!(*client.merge_reads.borrow(), ["branch_protections"]);
+        assert_eq!(
+            *client.merge_reads.borrow(),
+            ["statuses", "repo", "branch_protections"]
+        );
     }
 
     #[test]
@@ -4289,7 +4294,7 @@ mod tests {
         assert_eq!(merge_state_of(&client), "BLOCKED");
         assert_eq!(
             *client.merge_reads.borrow(),
-            ["branch_protections", "reviews"]
+            ["statuses", "repo", "branch_protections", "reviews"]
         );
     }
 
@@ -4309,7 +4314,7 @@ mod tests {
         assert_eq!(merge_state_of(&client), "BEHIND");
         assert_eq!(
             *client.merge_reads.borrow(),
-            ["branch_protections", "compare"]
+            ["statuses", "repo", "branch_protections", "compare"]
         );
     }
 
@@ -4337,7 +4342,10 @@ mod tests {
         };
 
         assert_eq!(merge_state_of(&client), "UNKNOWN");
-        assert_eq!(*client.merge_reads.borrow(), ["branches"]);
+        assert_eq!(
+            *client.merge_reads.borrow(),
+            ["statuses", "repo", "branches"]
+        );
     }
 
     #[test]
@@ -4353,7 +4361,7 @@ mod tests {
         assert_eq!(merge_state_of(&client), "CLEAN");
         assert_eq!(
             *client.merge_reads.borrow(),
-            ["branch_protections", "branches"]
+            ["statuses", "repo", "branch_protections", "branches"]
         );
     }
 
@@ -4382,7 +4390,10 @@ mod tests {
                 {"number": 8, "mergeStateStatus": "CLEAN"},
             ])
         );
-        assert_eq!(*client.merge_reads.borrow(), ["branch_protections"]);
+        assert_eq!(
+            *client.merge_reads.borrow(),
+            ["statuses", "repo", "branch_protections", "statuses"]
+        );
     }
 
     #[test]
