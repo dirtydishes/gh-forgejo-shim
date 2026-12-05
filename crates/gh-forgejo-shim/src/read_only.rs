@@ -2639,10 +2639,13 @@ impl<'a> PullEnricher<'a> {
         };
         let protection = match rules {
             Some(rules) => Protection::for_branch(rules, branch),
+            // A base branch the forge can't find has no rule anyone can read, so the state stays
+            // unknown rather than reading as unprotected.
             None => self
                 .client
                 .get_branch_summary(self.repo, branch)?
-                .and_then(BranchSummary::protection),
+                .ok_or_else(|| ShimError::new(format!("base branch {branch} not found")))?
+                .protection(),
         };
         self.protections
             .borrow_mut()
@@ -4236,6 +4239,7 @@ mod tests {
         let client = FakeApi {
             pulls: vec![forgejo_pull(true)],
             check_statuses: vec![check_status("success")],
+            branch_summary: Some(json!({"name": "main", "protected": false})),
             ..FakeApi::default()
         };
 
@@ -4436,6 +4440,18 @@ mod tests {
         assert_eq!(code, 0, "{stderr}");
         let view: Value = serde_json::from_str(&stdout).expect("JSON output");
         assert_eq!(view, json!({"number": 8, "mergeStateStatus": "UNKNOWN"}));
+    }
+
+    #[test]
+    fn pr_view_reports_unknown_when_the_base_branch_is_missing() {
+        let client = FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            check_statuses: vec![check_status("success")],
+            branch_summary: None,
+            ..FakeApi::default()
+        };
+
+        assert_eq!(merge_state_of(&client), "UNKNOWN");
     }
 
     #[test]
