@@ -1065,7 +1065,7 @@ fn unescape_markdown_dest(raw: &str) -> String {
 }
 
 /// Scans an HTML inline/block slice for `<img ... src="...">` tags and records matching Forgejo
-/// media spans. Skips HTML comments and quoted attribute values cleanly.
+/// media spans. Skips HTML comments, and every tag's quoted attribute values.
 fn extract_html_img_spans(
     body: &str,
     node_range: Range<usize>,
@@ -1088,14 +1088,15 @@ fn extract_html_img_spans(
             }
             break;
         }
-        // Match `<img` followed by ASCII whitespace, `/` or `>`.
-        if bytes.len().saturating_sub(i) >= 4
-            && bytes[i + 1..i + 4].eq_ignore_ascii_case(b"img")
-            && bytes
-                .get(i + 4)
-                .is_some_and(|&b| b.is_ascii_whitespace() || b == b'/' || b == b'>')
-        {
-            let mut pos = i + 4;
+        // A start tag: walk every tag's attributes, so a quoted value is never read as markup
+        // (`<div title="<img src=...>">` holds no image), and take `src` only from `<img>`.
+        if bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic) {
+            let name_end = bytes[i + 1..]
+                .iter()
+                .position(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+                .map_or(bytes.len(), |n| i + 1 + n);
+            let is_img = bytes[i + 1..name_end].eq_ignore_ascii_case(b"img");
+            let mut pos = name_end;
             while pos < bytes.len() {
                 while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b'/')
                 {
@@ -1147,7 +1148,7 @@ fn extract_html_img_spans(
                         }
                     };
                     pos = next_pos;
-                    if attr_name.eq_ignore_ascii_case(b"src") && val_start < val_end {
+                    if is_img && attr_name.eq_ignore_ascii_case(b"src") && val_start < val_end {
                         let abs_start = node_range.start + val_start;
                         let abs_end = node_range.start + val_end;
                         if body.is_char_boundary(abs_start) && body.is_char_boundary(abs_end) {
@@ -1834,5 +1835,23 @@ mod tests {
             media_url_prefix(&under_path),
             "https://forge.test:8443/api/v3/_fga/media/"
         );
+    }
+
+    #[test]
+    fn img_markup_inside_another_tags_attribute_is_not_an_image() {
+        let base = public();
+        let html =
+            r#"<div title="<img src='https://forge.test/o/r/raw/branch/main/a.png'>">x</div>"#;
+        assert!(extract_image_spans(html, &base).is_empty());
+        let unquoted = "<p data-x=<img src=https://forge.test/o/r/raw/branch/main/a.png>>y</p>";
+        assert!(extract_image_spans(unquoted, &base).is_empty());
+        // A real image after such a tag still counts, and so do `<img/src=...>` and upper case.
+        let both = r#"<div title="<img src=x>"></div><IMG/src="https://forge.test/o/r/raw/branch/main/b.png">"#;
+        let spans = extract_image_spans(both, &base);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].target.path, vec!["b.png"]);
+        // `<imgx>` is not `<img>`.
+        let other = r#"<imgx src="https://forge.test/o/r/raw/branch/main/c.png">"#;
+        assert!(extract_image_spans(other, &base).is_empty());
     }
 }
