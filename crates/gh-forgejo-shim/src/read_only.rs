@@ -3949,6 +3949,57 @@ mod tests {
         .expect("valid status")
     }
 
+    /// An open PR #8 as Forgejo's API returns it. Its merge fields are `mergeable`, `merged`,
+    /// `merged_at`, `merged_by`, `merge_base` and `merge_commit_sha`: no `merge_state_status`.
+    fn forgejo_pull(mergeable: bool) -> Value {
+        json!({
+            "id": 108,
+            "number": 8,
+            "title": "Ship it",
+            "body": "",
+            "state": "open",
+            "draft": false,
+            "merged": false,
+            "merged_at": null,
+            "merged_by": null,
+            "mergeable": mergeable,
+            "merge_base": "def456",
+            "merge_commit_sha": null,
+            "html_url": "https://git.example.com/owner/repo/pulls/8",
+            "user": {
+                "id": 1,
+                "login": "alice",
+                "full_name": "Alice Example",
+                "avatar_url": "https://git.example.com/avatars/1",
+            },
+            "head": {"label": "feature", "ref": "feature", "sha": "abc123", "repo": null},
+            "base": {"label": "main", "ref": "main", "sha": "def456", "repo": null},
+        })
+    }
+
+    fn merge_state_of(client: &FakeApi) -> Value {
+        let (code, stdout, stderr) = run_fake(
+            &["pr", "view", "8", "--json", "mergeable,mergeStateStatus"],
+            client,
+            Some("token"),
+            None,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        let view: Value = serde_json::from_str(&stdout).expect("JSON output");
+        view["mergeStateStatus"].clone()
+    }
+
+    #[test]
+    fn pr_view_reports_clean_for_a_mergeable_pr_with_passing_checks() {
+        let client = FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            check_statuses: vec![check_status("success")],
+            ..FakeApi::default()
+        };
+
+        assert_eq!(merge_state_of(&client), "CLEAN");
+    }
+
     #[test]
     fn pr_checks_and_diff_use_statuses_and_files() {
         let client = FakeApi {
