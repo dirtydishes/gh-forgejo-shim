@@ -28,7 +28,7 @@ use fga_core::{
     forgejo::{Error, Forgejo, Session},
     graphql::{self, GithubSchema},
     map::WipPrefixes,
-    media::MediaStore,
+    media::{MEDIA_PATH_PREFIX, MediaStore},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -274,7 +274,7 @@ pub fn app(state: AppState) -> Router {
         .route("/{owner}/{repo}/pull/{number}/", get(pull_link))
         .route("/{owner}/{repo}/pull/{number}/{*rest}", get(pull_link))
         // Viewers load cached PR raster images via 256-bit capability URLs without Forgejo auth.
-        .route("/api/v3/_fga/media/{token}", get(media))
+        .route(&format!("{MEDIA_PATH_PREFIX}{{token}}"), get(media))
         .merge(api)
         .layer(middleware::from_fn_with_state(state.clone(), select_host))
         .with_state(state)
