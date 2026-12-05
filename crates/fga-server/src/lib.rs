@@ -11,10 +11,13 @@ pub mod usage;
 use async_graphql::Request;
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Request as HttpRequest, State},
+    extract::{DefaultBodyLimit, Path, Request as HttpRequest, State},
     http::{
         StatusCode,
-        header::{AUTHORIZATION, HOST},
+        header::{
+            AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST,
+            REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+        },
         uri::Authority,
     },
     middleware::{self, Next},
@@ -25,6 +28,7 @@ use fga_core::{
     forgejo::{Error, Forgejo, Session},
     graphql::{self, GithubSchema},
     map::WipPrefixes,
+    media::{CachedMedia, MEDIA_PATH_PREFIX, MediaStore},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -44,6 +48,9 @@ pub struct Host {
     expected_token: Option<[u8; 32]>,
     /// When set, the token sent to Forgejo in place of the admitted one.
     upstream_token: Option<String>,
+    /// When set, caches authorized Forgejo-hosted raster images from PR descriptions and serves
+    /// them on `/api/v3/_fga/media/{token}`. Enabled in server mode only.
+    media: Option<MediaStore>,
 }
 
 impl Host {
@@ -55,6 +62,17 @@ impl Host {
             wip_prefixes,
             expected_token: None,
             upstream_token: None,
+            media: None,
+        }
+    }
+
+    /// Serve Forgejo-hosted raster images referenced in PR descriptions through short-lived
+    /// capability URLs under `/api/v3/_fga/media/{token}`. Server mode turns this on; client-only
+    /// launchers leave it off because their local gateway exits with `gh`.
+    pub fn with_media_proxy(self) -> Self {
+        Self {
+            media: Some(MediaStore::new()),
+            ..self
         }
     }
 
@@ -255,9 +273,47 @@ pub fn app(state: AppState) -> Router {
         .route("/{owner}/{repo}/pull/{number}", get(pull_link))
         .route("/{owner}/{repo}/pull/{number}/", get(pull_link))
         .route("/{owner}/{repo}/pull/{number}/{*rest}", get(pull_link))
+        // Viewers load cached PR raster images via 256-bit capability URLs without Forgejo auth.
+        .route(&format!("{MEDIA_PATH_PREFIX}{{token}}"), get(media))
         .merge(api)
         .layer(middleware::from_fn_with_state(state.clone(), select_host))
         .with_state(state)
+}
+
+/// Serves a cached PR description raster image by its short-lived capability token. Unknown,
+/// malformed, expired or disabled tokens all answer `404`.
+async fn media(Extension(host): Extension<Arc<Host>>, Path(token): Path<String>) -> Response {
+    let Some(reply) = host.media.as_ref().and_then(|store| store.lookup(&token)) else {
+        return rest_error(Error::NotFound);
+    };
+    (
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, reply.media.content_type.to_owned()),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+            (
+                CONTENT_SECURITY_POLICY,
+                "default-src 'none'; sandbox".to_owned(),
+            ),
+            (REFERRER_POLICY, "no-referrer".to_owned()),
+            (
+                CACHE_CONTROL,
+                format!("private, max-age={}, no-transform", reply.remaining_secs),
+            ),
+        ],
+        // Every response shares the one cached buffer, so slow readers never hold copies.
+        axum::body::Bytes::from_owner(SharedMedia(reply.media)),
+    )
+        .into_response()
+}
+
+/// A cached image handed to a response body without copying it.
+struct SharedMedia(Arc<CachedMedia>);
+
+impl AsRef<[u8]> for SharedMedia {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.bytes
+    }
 }
 
 /// gh and ChatGPT link PRs as GitHub does, `/{o}/{r}/pull/{n}`, which Forgejo doesn't serve, so
@@ -440,15 +496,14 @@ async fn graphql_request(
     Extension(host): Extension<Arc<Host>>,
     Json(request): Json<Request>,
 ) -> Json<GithubResponse> {
-    let response = state
-        .schema
-        .execute(
-            request
-                .data(session)
-                .data(host.public_url.clone())
-                .data(host.wip_prefixes.clone()),
-        )
-        .await;
+    let mut request = request
+        .data(session)
+        .data(host.public_url.clone())
+        .data(host.wip_prefixes.clone());
+    if let Some(media) = host.media.clone() {
+        request = request.data(media);
+    }
+    let response = state.schema.execute(request).await;
     // Only the errors are rewritten: `data`, which the output budget bounds, is written out as it
     // is rather than copied into a second tree first.
     let total = response.errors.len();

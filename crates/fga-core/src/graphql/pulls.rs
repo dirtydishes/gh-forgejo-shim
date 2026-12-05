@@ -80,6 +80,22 @@ impl PullRequest {
             ctx.data_unchecked::<Url>(),
         ))
     }
+    async fn rewritten_body(&self, ctx: &Context<'_>) -> String {
+        match (
+            ctx.data_opt::<crate::media::MediaStore>(),
+            ctx.data_opt::<Url>(),
+        ) {
+            (Some(media), Some(public)) => {
+                let session = ctx.data_unchecked::<Session>();
+                session
+                    .memoize_media_body(&self.source.body, || {
+                        media.rewrite_markdown(&self.source.body, session, public)
+                    })
+                    .await
+            }
+            _ => self.source.body.clone(),
+        }
+    }
 }
 #[Object]
 impl PullRequest {
@@ -102,15 +118,22 @@ impl PullRequest {
     async fn title(&self, ctx: &Context<'_>) -> &str {
         map::title(&self.source, ctx.data_unchecked::<map::WipPrefixes>())
     }
-    async fn body(&self) -> &str {
-        &self.source.body
+    async fn body(&self, ctx: &Context<'_>) -> String {
+        self.rewritten_body(ctx).await
     }
     #[graphql(name = "bodyHTML")]
     async fn body_html(&self, ctx: &Context<'_>) -> Html {
-        Html(
-            ctx.data_unchecked::<Session>()
-                .body_html(&self.source.body, ctx.data_opt::<url::Url>()),
-        )
+        let session = ctx.data_unchecked::<Session>();
+        let public = ctx.data_opt::<Url>();
+        let rewritten = self.rewritten_body(ctx).await;
+        // Capability URLs are longer than most image links; never let them push a body past the
+        // size `map::markdown` renders, or one image would turn the whole description to text.
+        let body = if rewritten.len() > crate::map::markdown::MAX_RENDERED_BYTES {
+            &self.source.body
+        } else {
+            &rewritten
+        };
+        Html(session.body_html(body, public))
     }
     async fn url(&self) -> Uri {
         Uri(map::pull_web_url(&self.source.html_url))

@@ -14,7 +14,11 @@ T3 Code reads pull requests by sending GitHub GraphQL to `https://<forge>/api/gr
 through `gh`, once `gh auth token` gives it a token for the host. Only a gateway in
 [server mode](gateway/server-mode.md) answers there. The gateway serves the documents behind its
 pull request panel, the `pull_request_read` tool and its pull request watch, so a watched pull
-request wakes its thread when Forgejo's checks finish. Forgejo has no stacked pull requests or merge
+request wakes its thread when Forgejo's checks finish. In server mode it also serves images that a pull
+request description links from the repository's own files (`/raw/` and `/media/` links) through
+short-lived URLs under `/api/v3/`, so they load in a private repository's pull request viewer;
+writing the description back restores the original links. Images attached by drag and drop
+(`/attachments/` links) still need a Forgejo login. Forgejo has no stacked pull requests or merge
 queue, so those read as none.
 
 Review threads, reactions, commit stats, issue detail, and updating or deleting a branch still use
