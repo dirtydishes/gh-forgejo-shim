@@ -209,7 +209,8 @@ async fn start_gateway(with_media: bool) -> Harness {
                     }
                     fetches.fetch_add(1, Ordering::Relaxed);
                     match path.as_str() {
-                        "docs/after.jpg" => (
+                        // Branch links go upstream as `{ref}/{path}` for Forgejo to resolve.
+                        "main/docs/after.jpg" => (
                             [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
                             JPEG_BYTES,
                         )
