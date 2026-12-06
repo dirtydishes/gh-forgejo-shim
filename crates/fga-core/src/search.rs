@@ -110,17 +110,6 @@ impl Range {
         Ok(Self { since, before })
     }
 
-    /// Both ranges at once, as GitHub joins repeated qualifiers: `merged:>=A merged:<B`.
-    fn and(self, other: Self) -> Self {
-        Self {
-            since: self.since.max(other.since),
-            before: match (self.before, other.before) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            },
-        }
-    }
-
     /// Whether a Forgejo timestamp falls in the range. A missing or unreadable one never does.
     pub fn contains(&self, at: Option<&str>) -> bool {
         at.and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
@@ -360,10 +349,11 @@ impl Search {
                 ("head", value) if result.head.is_none() => result.head = Some(value.into()),
                 ("base", value) if result.base.is_none() => result.base = Some(value.into()),
                 ("in", "title") => result.title_only = true,
-                ("merged", value) => {
-                    let range = Range::parse(value)?;
-                    result.merged = Some(result.merged.map_or(range, |r| r.and(range)));
+                // GitHub doesn't narrow by a second `merged:`, so refuse one rather than guess.
+                ("merged", _) if result.merged.is_some() => {
+                    return Err("search takes one merged: qualifier".into());
                 }
+                ("merged", value) => result.merged = Some(Range::parse(value)?),
                 ("sort", value) if !sort_explicit => {
                     sort_explicit = true;
                     result.filters.sort = match value {
@@ -540,16 +530,19 @@ mod tests {
             assert!(matches(range, inside), "{range} holds {inside}");
             assert!(!matches(range, outside), "{range} leaves out {outside}");
         }
-        let s = Search::parse(
-            "repo:o/r type:pr merged:>=2026-11-01 merged:<2026-11-03",
-            "viewer",
-        )
-        .unwrap();
-        let range = s.merged.unwrap();
-        assert!(range.contains(Some("2026-11-02T23:59:59Z")));
-        assert!(!range.contains(Some("2026-11-03T00:00:00Z")));
-        assert!(!range.contains(Some("2026-10-31T00:00:00Z")));
-        assert!(!range.contains(None), "an unmerged PR has no merge time");
+        assert_eq!(
+            Search::parse(
+                "repo:o/r type:pr merged:>=2026-11-01 merged:<2026-11-03",
+                "viewer",
+            )
+            .unwrap_err(),
+            "search takes one merged: qualifier"
+        );
+        let s = Search::parse("repo:o/r type:pr merged:2026-11-01..2026-11-02", "viewer").unwrap();
+        assert!(
+            !s.merged.unwrap().contains(None),
+            "an unmerged PR has no merge time"
+        );
         assert_eq!(s.state, State::Merged, "only merged PRs match merged:");
         assert_eq!(
             s.filters.upstream(s.state, s.kind)[0],
