@@ -130,7 +130,8 @@ impl Range {
             })
     }
 }
-/// The span a GitHub date names: a whole UTC day, or the second a time names.
+/// The span a GitHub date names: a whole UTC day, the second a time names, or the instant a
+/// time with a fraction names.
 fn moment(text: &str) -> Option<(OffsetDateTime, OffsetDateTime)> {
     let (date, time) = match text.split_once('T') {
         Some((date, time)) => (date, Some(time)),
@@ -157,11 +158,14 @@ fn moment(text: &str) -> Option<(OffsetDateTime, OffsetDateTime)> {
     } else {
         format!("{text}Z")
     };
-    let start = OffsetDateTime::parse(&full, &Rfc3339)
-        .ok()?
-        .replace_nanosecond(0)
-        .ok()?;
-    Some((start, after(start, Duration::seconds(1))))
+    let start = OffsetDateTime::parse(&full, &Rfc3339).ok()?;
+    // A time with a fraction names that instant; one without names its whole second.
+    let length = if time.contains('.') {
+        Duration::NANOSECOND
+    } else {
+        Duration::SECOND
+    };
+    Some((start, after(start, length)))
 }
 /// The end of a span that starts at `start`. The last day `time` can hold has no successor, so its
 /// span runs to the last moment instead.
@@ -520,6 +524,17 @@ mod tests {
                 ">2026-11-01T10:00:00+02:00",
                 "2026-11-01T08:00:01Z",
                 "2026-11-01T08:00:00Z",
+            ),
+            // A fraction names an instant inside its second.
+            (
+                "<2024-01-31T21:04:12.5Z",
+                "2024-01-31T21:04:12Z",
+                "2024-01-31T21:04:12.5Z",
+            ),
+            (
+                ">=2024-01-31T21:04:12.5Z",
+                "2024-01-31T21:04:12.5Z",
+                "2024-01-31T21:04:12Z",
             ),
         ] {
             assert!(matches(range, inside), "{range} holds {inside}");
