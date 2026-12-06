@@ -1,6 +1,6 @@
 //! The repo-scoped subset of GitHub search emitted by gh. Reject everything else.
 use crate::forgejo;
-use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{Duration, OffsetDateTime, PrimitiveDateTime, format_description::well_known::Rfc3339};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -150,7 +150,7 @@ fn moment(text: &str) -> Option<(OffsetDateTime, OffsetDateTime)> {
     }
     let Some(time) = time else {
         let start = OffsetDateTime::parse(&format!("{date}T00:00:00Z"), &Rfc3339).ok()?;
-        return Some((start, start + Duration::days(1)));
+        return Some((start, after(start, Duration::days(1))));
     };
     let full = if time.ends_with(['Z', 'z']) || time.contains(['+', '-']) {
         text.to_owned()
@@ -161,7 +161,14 @@ fn moment(text: &str) -> Option<(OffsetDateTime, OffsetDateTime)> {
         .ok()?
         .replace_nanosecond(0)
         .ok()?;
-    Some((start, start + Duration::seconds(1)))
+    Some((start, after(start, Duration::seconds(1))))
+}
+/// The end of a span that starts at `start`. The last day `time` can hold has no successor, so its
+/// span runs to the last moment instead.
+fn after(start: OffsetDateTime, length: Duration) -> OffsetDateTime {
+    start
+        .checked_add(length)
+        .unwrap_or(PrimitiveDateTime::MAX.assume_utc())
 }
 #[derive(Debug, Default)]
 pub struct Filters {
@@ -540,5 +547,25 @@ mod tests {
             "GitHub answers this with no PRs, not an error"
         );
         assert!(Search::parse("repo:o/r type:issue merged:>=2026-11-01", "viewer").is_err());
+    }
+
+    /// The last day and second `time` can hold have no successor to end their span on.
+    #[test]
+    fn merged_takes_the_last_representable_day() {
+        for range in [
+            ">=9999-12-31",
+            "<9999-12-31",
+            "9999-12-31",
+            ">9999-12-31",
+            "9999-12-31T23:59:59Z",
+            "2026-11-01..9999-12-31",
+        ] {
+            assert!(
+                Search::parse(&format!("repo:o/r is:pr merged:{range}"), "viewer").is_ok(),
+                "{range}"
+            );
+        }
+        let s = Search::parse("repo:o/r is:pr merged:>=9999-12-31", "viewer").unwrap();
+        assert!(!s.merged.unwrap().contains(Some("2026-11-01T00:00:00Z")));
     }
 }
