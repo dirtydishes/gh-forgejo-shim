@@ -27,6 +27,10 @@ links out of the proxy's logs.
 - **`gfj server check --help` prints the usage** instead of checking a forge named `--help`, and
   any other flag where the address belongs is a usage error (#336, #401).
 
+- **serde_json 1.0.157** fixes a stack overflow when parsing deeply nested JSON from untrusted
+  input (RUSTSEC-2026-0650), which a request to the gateway could trigger, and a `RawValue` read
+  from a map that skipped JSON validation (RUSTSEC-2026-0649) (#407).
+
 The v0.7.1 notes follow.
 
 # gh-forgejo-shim v0.7.1
