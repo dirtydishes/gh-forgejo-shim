@@ -30,6 +30,8 @@ struct Harness {
     saved_bodies: Arc<Mutex<Vec<String>>>,
     /// Once set, Carol can still read the PR but no longer the repository's files.
     carol_revoked: Arc<AtomicBool>,
+    /// Once set, `org/priv` is another repository: a new ID, readable, without the old files.
+    replaced: Arc<AtomicBool>,
 }
 
 async fn start_gateway(with_media: bool) -> Harness {
@@ -44,6 +46,9 @@ async fn start_gateway(with_media: bool) -> Harness {
     let revoked_repo = carol_revoked.clone();
     let revoked_raw = carol_revoked.clone();
     let revoked_media = carol_revoked.clone();
+    let replaced = Arc::new(AtomicBool::new(false));
+    let replaced_repo = replaced.clone();
+    let replaced_raw = replaced.clone();
 
     let pr_body = format!(
         "## Evidence\n\n\
@@ -102,8 +107,12 @@ async fn start_gateway(with_media: bool) -> Harness {
             "/api/v1/repos/org/priv",
             get(move |headers: HeaderMap| {
                 let revoked = revoked_repo.clone();
+                let replaced = replaced_repo.clone();
                 async move {
                     let mut repo = repo_json();
+                    if replaced.load(Ordering::Relaxed) {
+                        repo["id"] = json!(99);
+                    }
                     if revoked.load(Ordering::Relaxed)
                         && headers.get("authorization").is_some_and(|v| v == "token carol")
                     {
@@ -183,6 +192,7 @@ async fn start_gateway(with_media: bool) -> Harness {
             get(move |headers: HeaderMap, Path(path): Path<String>| {
                 let fetches = fetches.clone();
                 let revoked = revoked_raw.clone();
+                let replaced = replaced_raw.clone();
                 async move {
                     let auth = headers
                         .get("authorization")
@@ -190,6 +200,7 @@ async fn start_gateway(with_media: bool) -> Harness {
                         .unwrap_or("");
                     if auth == "token bob"
                         || (auth == "token carol" && revoked.load(Ordering::Relaxed))
+                        || replaced.load(Ordering::Relaxed)
                     {
                         return StatusCode::NOT_FOUND.into_response();
                     }
@@ -266,6 +277,7 @@ async fn start_gateway(with_media: bool) -> Harness {
         image_fetches,
         saved_bodies,
         carol_revoked,
+        replaced,
     }
 }
 
@@ -678,6 +690,34 @@ async fn server_mode_proxies_authorized_raster_images_isolates_users_and_restore
             .is_some_and(|m| m.contains("Read the pull request again")),
         "{h_reply}"
     );
+
+    // 12. The repository moves away and a readable one with a new ID takes its path: Alice's
+    //     cached PNG came from the old one, so her next read hands out no link for it and the old
+    //     link stops working.
+    harness.replaced.store(true, Ordering::Relaxed);
+    let (_, moved_reply) = graphql(
+        harness.addr,
+        "alice",
+        r#"{ repository(owner:"org", name:"priv") { pullRequest(number:1) { body } } }"#,
+        json!({}),
+    )
+    .await;
+    let moved_body = moved_reply["data"]["repository"]["pullRequest"]["body"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !extract_media_tokens(moved_body).contains(&tokens[0]),
+        "{moved_body}"
+    );
+    let (old_status, _, _) = raw_http(
+        harness.addr,
+        format!(
+            "GET /api/v3/_fga/media/{} HTTP/1.1\r\nHost: forge.test\r\nConnection: close\r\n\r\n",
+            tokens[0]
+        ),
+    )
+    .await;
+    assert_eq!(old_status, 404);
 }
 
 #[tokio::test]

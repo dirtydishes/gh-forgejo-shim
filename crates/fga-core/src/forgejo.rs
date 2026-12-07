@@ -107,7 +107,8 @@ pub struct Session {
     counts: Arc<AtomicUsize>,
     /// Reads made once for each item of a list ([`Session::item_read`]).
     items: Arc<ItemReads>,
-    /// Uncached media fetches this request may still ask Forgejo for ([`MAX_REQUEST_MEDIA_FETCHES`]).
+    /// Calls this request may still make to Forgejo for PR media: image fetches and repository
+    /// access checks ([`MAX_REQUEST_MEDIA_FETCHES`]).
     media_fetches: Arc<AtomicUsize>,
     /// Bytes this request may still read from Forgejo for PR media rewriting, separate from
     /// `budget` so image downloads never starve the rest of a GraphQL query.
@@ -169,8 +170,9 @@ const MAX_REQUEST_RENDERED_BYTES: usize = 1024 * 1024;
 /// between two commits to return one number, work no output or document limit sees, so a
 /// document that names many pull requests counts only the first few. T3 Code asks for one.
 pub const MAX_REQUEST_COMMIT_COUNTS: usize = 4;
-/// Distinct uncached images one request may fetch from Forgejo for server-mode PR descriptions.
-pub const MAX_REQUEST_MEDIA_FETCHES: usize = 16;
+/// Calls one request may make to Forgejo for server-mode PR description images: up to 16 image
+/// fetches and a repository access check for each repository the images come from.
+pub const MAX_REQUEST_MEDIA_FETCHES: usize = 24;
 /// Total image bytes one request may read from Forgejo for PR media rewriting, isolated from
 /// [`MAX_REQUEST_BYTES`] so PR images can never starve sibling GraphQL fields.
 const MAX_REQUEST_MEDIA_BYTES: usize = 16 * 1024 * 1024;
@@ -497,7 +499,7 @@ impl Session {
         self.token_hash
     }
 
-    /// Takes one of this request's uncached media fetches; false once they're spent.
+    /// Takes one of this request's media calls to Forgejo; false once they're spent.
     pub(crate) fn take_media_fetch(&self) -> bool {
         self.media_fetches
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
