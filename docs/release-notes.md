@@ -1,3 +1,34 @@
+# gh-forgejo-shim v0.7.2
+
+Upgrade both the wrapper and the gateway. The gateway image is
+`ghcr.io/dirtydishes/fga-server:0.7.2`. In server mode, also update the
+[nginx locations snippet](../packaging/gateway/nginx/fga-locations.conf) in your proxy (in Nginx
+Proxy Manager, the host's **Advanced** field): its new `/api/v3/_fga/media/` location keeps image
+links out of the proxy's logs.
+
+- **Images in pull request descriptions show in T3 Code, private repositories included.** T3 Code
+  loads a description's images without a Forgejo login, so images from a private repository showed
+  as unavailable. In server mode, the gateway now fetches each image the description links from the
+  repository's own files (`/raw/` and `/media/` links) with the reader's own token, keeps it in
+  memory for ten minutes, and points the description at a short-lived link under
+  `/api/v3/_fga/media/` that loads without a login. Only whole PNG, JPEG, GIF, WebP and AVIF files
+  are served, each link works only for an image its reader can still see, and memory and upstream
+  calls stay bounded. Titles, descriptions, comments and commit messages written back through the
+  gateway get the original links back; text holding an image link the gateway can't restore is
+  refused, with a request to read the pull request again. Images attached by drag and drop (#396)
+  and reference-style images (#398) are left as written for now; see
+  [apps.md](apps.md#t3-code) (#395).
+
+- **`gh pr list --search "merged:…"` works.** The gateway reads GitHub's date forms for `merged:`
+  (`>=2026-11-01`, `2026-11-01..2026-11-30`, a time with an offset or a fraction of a second) and
+  lists the closed pull requests merged in that range. A second `merged:` in one search is refused,
+  since GitHub doesn't narrow by it. Thanks to @TheTrustedAdvisor, who reported #375 (#400).
+
+- **`gfj server check --help` prints the usage** instead of checking a forge named `--help`, and
+  any other flag where the address belongs is a usage error (#336, #401).
+
+The v0.7.1 notes follow.
+
 # gh-forgejo-shim v0.7.1
 
 Upgrade the gateway (the wrapper has no CLI changes, and both ship as 0.7.1). The gateway image is
