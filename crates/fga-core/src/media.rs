@@ -1403,27 +1403,43 @@ fn parse_forge_media_url(
                 path: path.iter().map(|s| (*s).to_owned()).collect(),
             }
         }
-        // Forgejo web: /{owner}/{repo}/(raw|media)/(branch|tag)/{ref...}/{path...}. A branch or
-        // tag name may hold `/`, so the URL alone can't say where it ends. Forgejo's API takes
-        // `{ref}/{path}` as the file path and finds the ref the way its web pages do, so the
+        // Forgejo web: /{owner}/{repo}/(raw|media)/tag/{tag}/{path...}. A full `refs/tags/` name
+        // can't be read as a branch of the same name. A tag holding `/` is read as its first
+        // segment, which Forgejo then can't find, so that image stays as written.
+        [owner, repo, kind @ ("raw" | "media"), "tag", tag, path @ ..]
+            if !path.is_empty() && !owner.eq_ignore_ascii_case("api") && is_ref_name(tag) =>
+        {
+            MediaTarget {
+                owner: (*owner).to_owned(),
+                repo: (*repo).to_owned(),
+                kind: if *kind == "media" {
+                    MediaKind::Media
+                } else {
+                    MediaKind::Raw
+                },
+                rev: Some(format!("refs/tags/{tag}")),
+                path: path.iter().map(|s| (*s).to_owned()).collect(),
+            }
+        }
+        // Forgejo web: /{owner}/{repo}/(raw|media)/branch/{branch...}/{path...}. A branch name may
+        // hold `/`, so the URL alone can't say where it ends. Forgejo's API takes `{ref}/{path}`
+        // as the file path and finds the ref the way its web pages do, branches first, so the
         // whole rest goes upstream as the path, with no `ref`.
-        [
-            owner,
-            repo,
-            kind @ ("raw" | "media"),
-            "branch" | "tag",
-            rest @ ..,
-        ] if rest.len() >= 2 && !owner.eq_ignore_ascii_case("api") => MediaTarget {
-            owner: (*owner).to_owned(),
-            repo: (*repo).to_owned(),
-            kind: if *kind == "media" {
-                MediaKind::Media
-            } else {
-                MediaKind::Raw
-            },
-            rev: None,
-            path: rest.iter().map(|s| (*s).to_owned()).collect(),
-        },
+        [owner, repo, kind @ ("raw" | "media"), "branch", rest @ ..]
+            if rest.len() >= 2 && !owner.eq_ignore_ascii_case("api") =>
+        {
+            MediaTarget {
+                owner: (*owner).to_owned(),
+                repo: (*repo).to_owned(),
+                kind: if *kind == "media" {
+                    MediaKind::Media
+                } else {
+                    MediaKind::Raw
+                },
+                rev: None,
+                path: rest.iter().map(|s| (*s).to_owned()).collect(),
+            }
+        }
         _ => return None,
     };
 
@@ -1567,8 +1583,9 @@ mod tests {
             &sub,
         )
         .expect("subpath URL");
-        assert_eq!(sub_target.rev, None);
-        assert_eq!(sub_target.path, vec!["v1.0", "pic.png"]);
+        // A tag link names the tag in full, so a branch of the same name can't stand in for it.
+        assert_eq!(sub_target.rev.as_deref(), Some("refs/tags/v1.0"));
+        assert_eq!(sub_target.path, vec!["pic.png"]);
 
         // A branch name holding `/` goes upstream whole, for Forgejo to resolve.
         let (slash_target, _, _) = parse_forge_media_url(
