@@ -1448,10 +1448,11 @@ fn parse_forge_media_url(
     };
     // The original goes back wherever its capability URL stands when text is written back, which
     // may not be where it came from (a client can move a link). Rewrite only a URL that reads the
-    // same bare in Markdown, inside `<...>` and in an HTML attribute.
+    // same bare in Markdown, inside `<...>` and in a quoted or unquoted HTML attribute (CommonMark
+    // allows no `=` in an unquoted one).
     if !original_without_fragment
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?[]@!$%*+,;=".contains(&b))
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?[]@!$%*+,;".contains(&b))
     {
         return None;
     }
@@ -1546,14 +1547,17 @@ mod tests {
         assert_eq!(frag.as_deref(), Some("gh-dark-mode-only"));
 
         let (api_target, _, _) = parse_forge_media_url(
-            "https://forge.test/api/v1/repos/org/app/media/img/a.png?ref=main",
-            "https://forge.test/api/v1/repos/org/app/media/img/a.png?ref=main",
+            "https://forge.test/api/v1/repos/org/app/media/img/a.png",
+            "https://forge.test/api/v1/repos/org/app/media/img/a.png",
             &base,
         )
         .expect("api media URL");
         assert_eq!(api_target.kind, MediaKind::Media);
-        assert_eq!(api_target.rev.as_deref(), Some("main"));
+        assert_eq!(api_target.rev, None);
         assert_eq!(api_target.path, vec!["img", "a.png"]);
+        // `?ref=` needs `=`, which can't be restored safely everywhere: left as written.
+        let with_ref = "https://forge.test/api/v1/repos/org/app/media/img/a.png?ref=main";
+        assert!(parse_forge_media_url(with_ref, with_ref, &base).is_none());
 
         // Subpath public_url
         let sub = Url::parse("https://forge.test/forgejo").unwrap();
@@ -1622,7 +1626,7 @@ mod tests {
              ```\n\
              <p><img alt='src=\"decoy\"' src=\"https://forge.test/o/r/raw/commit/{sha}/d.png\" width=\"480\"></p>\n\
              <!-- <img src=\"https://forge.test/o/r/raw/commit/{sha}/commented.png\"> -->\n\
-             <img src='https://forge.test/api/v1/repos/o/r/raw/e.png?ref=main'>\n"
+             <img src='https://forge.test/api/v1/repos/o/r/raw/e.png'>\n"
         );
         let spans = extract_image_spans(&md, &base);
         let paths: Vec<&str> = spans.iter().map(|s| s.target.path[0].as_str()).collect();
@@ -1637,7 +1641,7 @@ mod tests {
         );
         assert_eq!(
             &md[spans[4].range.clone()],
-            "https://forge.test/api/v1/repos/o/r/raw/e.png?ref=main"
+            "https://forge.test/api/v1/repos/o/r/raw/e.png"
         );
     }
 
@@ -2013,6 +2017,8 @@ mod tests {
             "![a](<https://forge.test/o/r/raw/branch/main/my pic.png>)",
             r#"<img src="https://forge.test/api/v1/repos/o/r/raw/e.png?ref=main&amp;x=1">"#,
             "![a](https://forge.test/o/r/raw/branch/main/a(1).png)",
+            // `=` breaks an unquoted attribute the link could be moved into.
+            "![a](https://forge.test/api/v1/repos/o/r/raw/a.png?ref=main)",
             r#"<img src="https://forge.test/o/r/raw/branch/main/a'.png">"#,
         ] {
             assert!(
