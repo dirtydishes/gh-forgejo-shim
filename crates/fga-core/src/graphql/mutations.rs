@@ -192,13 +192,14 @@ impl Mutation {
             return Err(archived());
         }
         let session = ctx.data_unchecked::<Session>();
+        let title = restore_media(ctx, session, &input.title)?;
         let body = restore_media(ctx, session, input.body.as_deref().unwrap_or(""))?;
         let source = session
             .create_issue(
                 &id.owner,
                 &id.repository,
                 forgejo::CreateIssue {
-                    title: &input.title,
+                    title: &title,
                     body: &body,
                 },
             )
@@ -216,10 +217,11 @@ impl Mutation {
     ) -> async_graphql::Result<Option<CreatePullRequestPayload>> {
         let (id, _) = named_repository(ctx, &input.repository_id).await?;
         let session = ctx.data_unchecked::<Session>();
+        let title = restore_media(ctx, session, &input.title)?;
         let title = if input.draft.unwrap_or(false) {
-            draft_title(ctx, &input.title)?
+            draft_title(ctx, &title)?
         } else {
-            input.title
+            title
         };
         let body = restore_media(ctx, session, input.body.as_deref().unwrap_or(""))?;
         let mut source = session
@@ -328,6 +330,7 @@ impl Mutation {
         let title = input
             .title
             .map(|title| {
+                let title = restore_media(ctx, session, &title)?;
                 if source.draft {
                     draft_title(ctx, &title)
                 } else {
@@ -550,6 +553,9 @@ async fn merge(
 ) -> async_graphql::Result<PullRequest> {
     let id = id(value, "PullRequest")?;
     let session = ctx.data_unchecked::<Session>();
+    let headline = headline
+        .map(|headline| restore_media(ctx, session, &headline))
+        .transpose()?;
     let body = body
         .map(|body| restore_media(ctx, session, &body))
         .transpose()?;
