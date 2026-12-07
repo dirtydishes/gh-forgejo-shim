@@ -758,15 +758,15 @@ impl MediaStore {
         public_url: &Url,
         now: Instant,
     ) -> Result<String, Unrestorable> {
-        let prefix = media_url_prefix(public_url);
-        if !body.contains(&prefix) {
-            return Ok(body.to_owned());
-        }
+        // Host names ignore case, so `HTTPS://FORGE.TEST/...` reaches the same route. ASCII
+        // lowercasing keeps byte offsets, so matches index the original text.
+        let prefix = media_url_prefix(public_url).to_ascii_lowercase();
+        let lowered = body.to_ascii_lowercase();
         let mut inner = self.inner.lock().expect("media store lock");
         inner.purge_expired(now);
         let mut out = String::with_capacity(body.len());
         let mut cursor = 0;
-        while let Some(rel) = body[cursor..].find(&prefix) {
+        while let Some(rel) = lowered[cursor..].find(&prefix) {
             let start = cursor + rel;
             let token_start = start + prefix.len();
             let token_end = token_start + TOKEN_ENCODED_LEN;
@@ -792,8 +792,47 @@ impl MediaStore {
             cursor = token_start;
         }
         out.push_str(&body[cursor..]);
+        // Any other spelling of a live link (another host form, percent-escapes) would still load
+        // the image, so the text may carry no live token in any form.
+        if holds_live_token(&out, &inner, now) {
+            return Err(Unrestorable);
+        }
         Ok(out)
     }
+}
+
+/// Whether `text`, percent-decoded, holds a run of exactly one token's length that names a live
+/// cached image.
+fn holds_live_token(text: &str, inner: &StoreInner, now: Instant) -> bool {
+    if inner.by_token_hash.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = bytes.get(i + 1..i + 3)
+            && let Ok(hex) = std::str::from_utf8(hex)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(byte);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    decoded
+        .split(|&b| !is_token_byte(b))
+        .filter(|run| run.len() == TOKEN_ENCODED_LEN)
+        .any(|run| {
+            let cap_hash: [u8; 32] = Sha256::digest(run).into();
+            inner
+                .by_token_hash
+                .get(&cap_hash)
+                .is_some_and(|entry| now < entry.expires_at)
+        })
 }
 
 /// Text written back holds a gateway image link that the gateway can't turn back into its
@@ -2146,5 +2185,52 @@ mod tests {
         assert!(insert("b.png", 100).is_some());
         let inner = store.inner.lock().unwrap();
         assert_eq!(inner.resident.load(Ordering::Relaxed), PNG_BYTES.len());
+    }
+
+    #[test]
+    fn a_live_link_in_any_other_spelling_is_refused() {
+        let store = MediaStore::new();
+        let now = Instant::now();
+        let alice = [8u8; 32];
+        let bob = [9u8; 32];
+        let base = public();
+        let orig = "https://forge.test/o/r/raw/branch/main/a.png";
+        let token = store
+            .insert_for_user(
+                alice,
+                png_target("a.png"),
+                1,
+                "image/png",
+                PNG_BYTES.to_vec(),
+                orig.into(),
+                now,
+            )
+            .expect("insert");
+        // The host's case doesn't matter: Alice's own link still restores.
+        let upper = format!("![a](HTTPS://FORGE.TEST/api/v3/_fga/media/{token})");
+        assert_eq!(
+            store.restore_markdown_at(&upper, alice, &base, now),
+            Ok(format!("![a]({orig})"))
+        );
+        // Under another login, or spelled in a way the prefix doesn't match, it's refused.
+        let escaped = format!(
+            "see https://forge.test/api/v3/%5Ffga/media/{}%{:02X}{}",
+            &token[..10],
+            token.as_bytes()[10],
+            &token[11..]
+        );
+        for text in [upper.clone(), escaped] {
+            assert_eq!(
+                store.restore_markdown_at(&text, bob, &base, now),
+                Err(Unrestorable),
+                "{text}"
+            );
+        }
+        // Text with no live token passes untouched.
+        let plain = "a 43-char run that isn't a token: abcdefghijabcdefghijabcdefghijabcdefghij123";
+        assert_eq!(
+            store.restore_markdown_at(plain, bob, &base, now),
+            Ok(plain.to_owned())
+        );
     }
 }
