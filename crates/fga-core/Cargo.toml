@@ -18,7 +18,7 @@ regex.workspace = true
 tokio.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 yaml-rust2 = { version = "0.13", default-features = false }
-comrak = { version = "0.59.0", default-features = false }
+comrak = { version = "1.3.0", default-features = false }
 ammonia = "4.2.5"
 getrandom = "0.4"
 time = { version = "0.3", features = ["parsing"] }
