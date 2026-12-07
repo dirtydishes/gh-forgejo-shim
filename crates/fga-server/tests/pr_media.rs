@@ -656,6 +656,28 @@ async fn server_mode_proxies_authorized_raster_images_isolates_users_and_restore
         "{r_reply}"
     );
     assert_eq!(harness.saved_bodies.lock().unwrap().len(), 3);
+
+    // 11. The same holds for every text a write sends, such as a landing's commit headline.
+    let land = r#"mutation($id: ID!, $headline: String!) {
+        mergePullRequest(input: { pullRequestId: $id, commitHeadline: $headline }) {
+            pullRequest { number }
+        }
+    }"#;
+    let alice_link = format!("https://forge.test/api/v3/_fga/media/{}", tokens[0]);
+    let (h_status, h_reply) = graphql(
+        harness.addr,
+        "bob",
+        land,
+        json!({"id": pr_id, "headline": format!("Land {alice_link}")}),
+    )
+    .await;
+    assert_eq!(h_status, 200);
+    assert!(
+        h_reply["errors"][0]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Read the pull request again")),
+        "{h_reply}"
+    );
 }
 
 #[tokio::test]
