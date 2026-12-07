@@ -21,8 +21,14 @@ use std::{
 };
 
 const SHA: &str = "01e96ba35c7f7269c444eb762f9151d4987d3a9c";
-const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png-payload";
-const JPEG_BYTES: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIFfake-jpeg-payload";
+/// The smallest files the gateway takes as whole images: a 1x1 PNG's chunks to `IEND`, and a
+/// JPEG's segments to `EOI`.
+const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\
+    \x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x06IDATpixels\x00\x00\x00\x00\
+    \x00\x00\x00\x00IEND\x00\x00\x00\x00";
+const JPEG_BYTES: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\
+    \xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x12\x34\xff\xd9";
 
 struct Harness {
     addr: SocketAddr,

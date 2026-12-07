@@ -894,40 +894,232 @@ fn build_media_url(public_url: &Url, token: &str, fragment: Option<&str>) -> Str
     url
 }
 
-/// Identifies safe raster image formats strictly from magic bytes. Never accepts SVG, HTML, text,
-/// JSON, Git LFS pointers or arbitrary private repository files.
+/// Names the raster format of `bytes` when the whole file is that format's structure, from its
+/// signature to its proper end: PNG chunks to `IEND`, JPEG segments to `EOI`, GIF blocks to the
+/// trailer, and WebP and AVIF containers whose sizes add up to the file. A signature alone, or
+/// anything appended after the image, isn't an image. Never accepts SVG, HTML, text, JSON, Git LFS
+/// pointers or other repository files. Pixels aren't decoded: the response's headers keep a
+/// browser from treating the bytes as anything but an image.
 pub fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Some("image/png");
+        return png_is_whole(bytes).then_some("image/png");
     }
-    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-        return Some("image/jpeg");
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        return jpeg_is_whole(bytes).then_some("image/jpeg");
     }
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some("image/gif");
+        return gif_is_whole(bytes).then_some("image/gif");
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp");
+        return webp_is_whole(bytes).then_some("image/webp");
     }
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        let major = &bytes[8..12];
-        if major == b"avif" || major == b"avis" {
-            return Some("image/avif");
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        return avif_is_whole(bytes).then_some("image/avif");
+    }
+    None
+}
+
+fn be32(bytes: &[u8], at: usize) -> Option<usize> {
+    let b = bytes.get(at..at.checked_add(4)?)?;
+    usize::try_from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])).ok()
+}
+
+fn le32(bytes: &[u8], at: usize) -> Option<usize> {
+    let b = bytes.get(at..at.checked_add(4)?)?;
+    usize::try_from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok()
+}
+
+/// `IHDR` first, then chunks (length, type, data, CRC) until `IEND` ends the file.
+fn png_is_whole(bytes: &[u8]) -> bool {
+    let mut at = 8;
+    let mut first = true;
+    loop {
+        let (Some(len), Some(kind)) = (be32(bytes, at), bytes.get(at + 4..at + 8)) else {
+            return false;
+        };
+        if !kind.iter().all(u8::is_ascii_alphabetic) || (first && (kind != b"IHDR" || len != 13)) {
+            return false;
         }
-        let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-        if box_size >= 16 && box_size <= bytes.len() {
-            let end = box_size.min(64);
-            let mut offset = 16;
-            while offset + 4 <= end {
-                let brand = &bytes[offset..offset + 4];
-                if brand == b"avif" || brand == b"avis" {
-                    return Some("image/avif");
+        first = false;
+        let Some(end) = len.checked_add(at + 12).filter(|&end| end <= bytes.len()) else {
+            return false;
+        };
+        if kind == b"IEND" {
+            return end == bytes.len();
+        }
+        at = end;
+    }
+}
+
+/// Segments after `SOI`, with each scan's entropy-coded data, until `EOI` ends the file.
+fn jpeg_is_whole(bytes: &[u8]) -> bool {
+    let mut at = 2;
+    loop {
+        if bytes.get(at) != Some(&0xFF) {
+            return false;
+        }
+        while bytes.get(at) == Some(&0xFF) {
+            at += 1;
+        }
+        let Some(&marker) = bytes.get(at) else {
+            return false;
+        };
+        at += 1;
+        match marker {
+            0xD9 => return at == bytes.len(),
+            0xD0..=0xD7 | 0x01 => {}
+            0x00 | 0xD8 => return false,
+            _ => {
+                let Some(len) = bytes
+                    .get(at..at + 2)
+                    .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+                    .filter(|&len| len >= 2)
+                else {
+                    return false;
+                };
+                at += len;
+                if at > bytes.len() {
+                    return false;
                 }
-                offset += 4;
+                if marker == 0xDA {
+                    // Entropy-coded data runs to the next marker that isn't a stuffed `FF 00`,
+                    // a restart marker or fill.
+                    loop {
+                        let Some(ff) = bytes[at..].iter().position(|&b| b == 0xFF) else {
+                            return false;
+                        };
+                        at += ff;
+                        match bytes.get(at + 1) {
+                            Some(0x00 | 0xD0..=0xD7) => at += 2,
+                            Some(0xFF) => at += 1,
+                            Some(_) => break,
+                            None => return false,
+                        }
+                    }
+                }
             }
         }
     }
-    None
+}
+
+/// The screen descriptor and colour table, then image and extension blocks until the trailer
+/// ends the file.
+fn gif_is_whole(bytes: &[u8]) -> bool {
+    fn colour_table(packed: u8) -> usize {
+        if packed & 0x80 == 0 {
+            0
+        } else {
+            3 << ((packed & 0x07) + 1)
+        }
+    }
+    fn sub_blocks(bytes: &[u8], mut at: usize) -> Option<usize> {
+        loop {
+            let size = usize::from(*bytes.get(at)?);
+            at += 1;
+            if size == 0 {
+                return Some(at);
+            }
+            at += size;
+            if at > bytes.len() {
+                return None;
+            }
+        }
+    }
+    let Some(&packed) = bytes.get(10) else {
+        return false;
+    };
+    let mut at = 13 + colour_table(packed);
+    loop {
+        let next = match bytes.get(at) {
+            Some(0x3B) => return at + 1 == bytes.len(),
+            Some(0x21) if bytes.get(at + 1).is_some() => sub_blocks(bytes, at + 2),
+            Some(0x2C) => match bytes.get(at + 9) {
+                Some(&packed) => {
+                    let data = at + 10 + colour_table(packed);
+                    // The LZW minimum code size, then the image data.
+                    bytes.get(data).and_then(|_| sub_blocks(bytes, data + 1))
+                }
+                None => None,
+            },
+            _ => None,
+        };
+        match next {
+            Some(next) => at = next,
+            None => return false,
+        }
+    }
+}
+
+/// A RIFF size that matches the file, filled exactly by chunks, the first an image chunk.
+fn webp_is_whole(bytes: &[u8]) -> bool {
+    if le32(bytes, 4).and_then(|size| size.checked_add(8)) != Some(bytes.len()) {
+        return false;
+    }
+    let mut at = 12;
+    let mut first = true;
+    while at < bytes.len() {
+        let (Some(kind), Some(size)) = (bytes.get(at..at + 4), le32(bytes, at + 4)) else {
+            return false;
+        };
+        if first && !matches!(kind, b"VP8 " | b"VP8L" | b"VP8X") {
+            return false;
+        }
+        first = false;
+        match (at + 8)
+            .checked_add(size)
+            .and_then(|end| end.checked_add(size & 1))
+            .filter(|&end| end <= bytes.len())
+        {
+            Some(end) => at = end,
+            None => return false,
+        }
+    }
+    !first
+}
+
+/// ISO boxes that fill the file exactly, the first an `ftyp` naming an AVIF brand, with the `meta`
+/// box that describes the image.
+fn avif_is_whole(bytes: &[u8]) -> bool {
+    let mut at = 0;
+    let mut first = true;
+    let mut meta = false;
+    while at < bytes.len() {
+        let (Some(size), Some(kind)) = (be32(bytes, at), bytes.get(at + 4..at + 8)) else {
+            return false;
+        };
+        let (header, size) = match size {
+            0 => (8, bytes.len() - at),
+            1 => match bytes
+                .get(at + 8..at + 16)
+                .and_then(|b| usize::try_from(u64::from_be_bytes(b.try_into().ok()?)).ok())
+            {
+                Some(large) => (16, large),
+                None => return false,
+            },
+            size => (8, size),
+        };
+        let Some(end) = at
+            .checked_add(size)
+            .filter(|&end| size >= header && end <= bytes.len())
+        else {
+            return false;
+        };
+        if first {
+            // Major brand, minor version, then compatible brands.
+            let brands = &bytes[at + header..end];
+            let named = |b: &[u8]| b == b"avif" || b == b"avis";
+            if kind != b"ftyp"
+                || brands.len() < 8
+                || !(named(&brands[..4]) || brands[8..].as_chunks::<4>().0.iter().any(|b| named(b)))
+            {
+                return false;
+            }
+        }
+        first = false;
+        meta |= kind == b"meta";
+        at = end;
+    }
+    meta
 }
 
 struct ImageSpan {
@@ -1569,17 +1761,78 @@ mod tests {
         Url::parse("https://forge.test").unwrap()
     }
 
-    #[test]
-    fn sniff_accepts_raster_images_and_rejects_active_or_text_files() {
-        assert_eq!(sniff_image(PNG_BYTES), Some("image/png"));
-        assert_eq!(sniff_image(JPEG_BYTES), Some("image/jpeg"));
-        assert_eq!(sniff_image(GIF_BYTES), Some("image/gif"));
-        assert_eq!(sniff_image(WEBP_BYTES), Some("image/webp"));
-        assert_eq!(sniff_image(AVIF_BYTES), Some("image/avif"));
-        assert_eq!(sniff_image(AVIF_COMPAT_BYTES), Some("image/avif"));
+    /// Minimal well-formed files of each format the gateway serves.
+    pub(crate) fn whole_images() -> Vec<(&'static str, Vec<u8>)> {
+        fn png_chunk(kind: &[u8], data: &[u8]) -> Vec<u8> {
+            let mut c = (data.len() as u32).to_be_bytes().to_vec();
+            c.extend_from_slice(kind);
+            c.extend_from_slice(data);
+            c.extend_from_slice(&[0; 4]);
+            c
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(png_chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]));
+        png.extend(png_chunk(b"IDAT", b"pixels"));
+        png.extend(png_chunk(b"IEND", b""));
 
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        jpeg.extend_from_slice(b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 0x3F, 0]);
+        jpeg.extend_from_slice(&[0x12, 0x34, 0xFF, 0x00, 0x56, 0xFF, 0xD0, 0x78]);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+        let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00".to_vec();
+        gif.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+        gif.extend_from_slice(&[0x21, 0xF9, 4, 0, 0, 0, 0, 0]);
+        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x4C, 0x01, 0, 0x3B]);
+
+        let mut webp = b"RIFF\x12\x00\x00\x00WEBPVP8L\x05\x00\x00\x00".to_vec();
+        webp.extend_from_slice(&[0x2F, 0, 0, 0, 0, 0]);
+
+        let mut avif = b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifmif1".to_vec();
+        avif.extend_from_slice(b"\x00\x00\x00\x0cmetainfo\x00\x00\x00\x0cmdatdata");
+        let mut avif_compat = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00miafavif".to_vec();
+        avif_compat.extend_from_slice(b"\x00\x00\x00\x0cmetainfo\x00\x00\x00\x0cmdatdata");
+
+        vec![
+            ("image/png", png),
+            ("image/jpeg", jpeg),
+            ("image/gif", gif),
+            ("image/webp", webp),
+            ("image/avif", avif),
+            ("image/avif", avif_compat),
+        ]
+    }
+
+    #[test]
+    fn sniff_accepts_whole_raster_images_and_rejects_everything_else() {
+        for (content_type, image) in whole_images() {
+            assert_eq!(sniff_image(&image), Some(content_type), "{content_type}");
+            // Cut short, or with anything after its end, it isn't an image.
+            assert_eq!(
+                sniff_image(&image[..image.len() - 1]),
+                None,
+                "{content_type} cut"
+            );
+            let mut padded = image.clone();
+            padded.extend_from_slice(b"SECRET_KEY=hunter2");
+            assert_eq!(sniff_image(&padded), None, "{content_type} padded");
+        }
+        // A signature alone, as sol-r1#5 showed.
+        for signature in [
+            b"\x89PNG\r\n\x1a\n".as_slice(),
+            PNG_BYTES,
+            JPEG_BYTES,
+            GIF_BYTES,
+            b"GIF89a".as_slice(),
+            WEBP_BYTES,
+            AVIF_BYTES,
+            AVIF_COMPAT_BYTES,
+        ] {
+            assert_eq!(sniff_image(signature), None, "{signature:?}");
+        }
         assert_eq!(
-            sniff_image(b"\x00\x00\x00\x1cftypmif1\x00\x00\x00\x00miafavif"),
+            sniff_image(b"\x00\x00\x00\x1cftypmif1\x00\x00\x00\x00miafheic"),
             None
         );
         assert_eq!(sniff_image(b""), None);
