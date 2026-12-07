@@ -21,7 +21,7 @@ use comrak::{Arena, Options, parse_document};
 use futures_util::stream::{self, StreamExt};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     ops::Range,
     sync::{
         Arc, Mutex,
@@ -65,6 +65,11 @@ const REVERSE_ENTRY_OVERHEAD: usize = 128;
 /// Longest image URL, as written in the body, that the gateway rewrites. Longer URLs are left
 /// untouched, so a padded query string can't pin memory in the stores.
 const MAX_ORIGINAL_URL_BYTES: usize = 2048;
+
+/// How long an image link stays safe from eviction after a read hands it out: longer than any
+/// request, so a response never carries a link it evicted, and long enough for the viewer to load
+/// it. A full cache of such links takes no new images until they age.
+const HANDED_OUT_PIN: Duration = Duration::from_secs(60);
 
 /// Most distinct images rewritten in a single Markdown body.
 const MAX_IMAGES_PER_BODY: usize = 16;
@@ -151,6 +156,8 @@ enum UserTargetState {
     Cached {
         capability_token: String,
         cap_token_hash: [u8; 32],
+        /// Forgejo's ID for the repository the image was fetched from.
+        repo_id: i64,
     },
     Rejected,
 }
@@ -162,7 +169,8 @@ struct UserTargetEntry {
 }
 
 enum UserLookup {
-    Hit(String),
+    /// The cached link and the ID of the repository its image came from.
+    Hit(String, i64),
     Rejected,
     Miss,
 }
@@ -245,10 +253,12 @@ impl StoreInner {
         }
     }
 
-    fn evict_oldest(&mut self) -> bool {
+    /// Evicts the least recently used image no read handed out in the last [`HANDED_OUT_PIN`].
+    fn evict_oldest(&mut self, now: Instant) -> bool {
         let Some(&oldest_key) = self
             .by_token_hash
             .iter()
+            .filter(|(_, entry)| now.saturating_duration_since(entry.last_used) >= HANDED_OUT_PIN)
             .min_by_key(|(_, entry)| entry.last_used)
             .map(|(k, _)| k)
         else {
@@ -389,20 +399,41 @@ impl MediaStore {
         if now >= existing.expires_at {
             return UserLookup::Miss;
         }
-        let (token, cap_hash) = match &existing.state {
+        let (token, cap_hash, repo_id) = match &existing.state {
             UserTargetState::Cached {
                 capability_token,
                 cap_token_hash,
-            } => (capability_token.clone(), *cap_token_hash),
+                repo_id,
+            } => (capability_token.clone(), *cap_token_hash, *repo_id),
             UserTargetState::Rejected => return UserLookup::Rejected,
         };
         match inner.by_token_hash.get_mut(&cap_hash) {
             Some(entry) => {
                 entry.last_used = now;
-                UserLookup::Hit(token)
+                UserLookup::Hit(token, repo_id)
             }
             None => UserLookup::Miss,
         }
+    }
+
+    /// The ID of the repository `owner/repo`, while the caller can read its files. One of the
+    /// request's media calls, under a gateway-wide fetch slot.
+    async fn readable_repository(&self, session: &Session, owner: &str, repo: &str) -> Option<i64> {
+        if !session.take_media_fetch() {
+            return None;
+        }
+        let check = async {
+            let _slot = self.fetch_slots.acquire().await.ok()?;
+            session.repository(owner, repo).await.ok()
+        };
+        let repository = tokio::time::timeout(MEDIA_FETCH_TIMEOUT, check)
+            .await
+            .ok()
+            .flatten()?;
+        repository
+            .permissions
+            .is_some_and(|p| p.pull)
+            .then_some(repository.id)
     }
 
     /// Drops this caller's cached copy of an image, and its link.
@@ -473,10 +504,12 @@ impl MediaStore {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_for_user(
         &self,
         user_hash: [u8; 32],
         target: MediaTarget,
+        repo_id: i64,
         content_type: &'static str,
         mut bytes: Vec<u8>,
         original_url: String,
@@ -498,7 +531,9 @@ impl MediaStore {
             && let UserTargetState::Cached {
                 capability_token,
                 cap_token_hash,
+                repo_id: cached_repo,
             } = &existing.state
+            && *cached_repo == repo_id
             && inner.by_token_hash.contains_key(cap_token_hash)
         {
             return Some(capability_token.clone());
@@ -513,11 +548,13 @@ impl MediaStore {
         while inner.by_token_hash.len() >= self.max_cache_entries
             || resident(&inner) + size > self.max_cache_bytes
         {
-            if !inner.evict_oldest() {
+            if !inner.evict_oldest(now) {
                 break;
             }
         }
-        if resident(&inner) + size > self.max_cache_bytes {
+        if inner.by_token_hash.len() >= self.max_cache_entries
+            || resident(&inner) + size > self.max_cache_bytes
+        {
             return None;
         }
 
@@ -543,6 +580,7 @@ impl MediaStore {
                 state: UserTargetState::Cached {
                     capability_token: token.clone(),
                     cap_token_hash: cap_hash,
+                    repo_id,
                 },
                 inserted_at: now,
                 expires_at,
@@ -582,120 +620,102 @@ impl MediaStore {
 
         let user_hash = session.token_hash();
         let now = Instant::now();
-        // Keyed by target and spelling: see [`UserKey`].
-        let mut resolved: HashMap<(MediaTarget, String), String> = HashMap::new();
-        let mut to_fetch: Vec<(MediaTarget, String)> = Vec::new();
-        let mut seen: HashSet<(MediaTarget, String)> = HashSet::new();
-        let mut hits: Vec<((MediaTarget, String), String)> = Vec::new();
-
+        // Distinct images, keyed by target and spelling: see [`UserKey`].
+        let mut keys: Vec<(MediaTarget, String)> = Vec::new();
         for span in &spans {
             let key = (span.target.clone(), span.original_without_fragment.clone());
-            if seen.contains(&key) {
+            if keys.contains(&key) {
                 continue;
             }
-            if seen.len() >= MAX_IMAGES_PER_BODY {
+            if keys.len() >= MAX_IMAGES_PER_BODY {
                 break;
             }
-            seen.insert(key.clone());
-            match self.get_for_user(
-                user_hash,
-                &span.target,
-                &span.original_without_fragment,
-                now,
-            ) {
-                UserLookup::Hit(token) => hits.push((key, token)),
-                UserLookup::Rejected => {}
-                UserLookup::Miss => {
-                    if session.take_media_fetch() {
-                        to_fetch
-                            .push((span.target.clone(), span.original_without_fragment.clone()));
-                    }
-                }
+            keys.push(key);
+        }
+
+        // Each image's repository, checked once: its ID while the caller can read its files.
+        let mut access: HashMap<(String, String), Option<i64>> = HashMap::new();
+        for (target, _) in &keys {
+            let repo = (target.owner.clone(), target.repo.clone());
+            if let std::collections::hash_map::Entry::Vacant(slot) = access.entry(repo) {
+                slot.insert(
+                    self.readable_repository(session, &target.owner, &target.repo)
+                        .await,
+                );
             }
         }
 
-        // A cached image was readable when it was stored. Hand its link out again only while the
-        // caller can still read the repository's files; otherwise forget it and let Forgejo decide.
-        let mut readable: HashMap<(String, String), bool> = HashMap::new();
-        for (key, token) in hits {
-            let repo = (key.0.owner.clone(), key.0.repo.clone());
-            let allowed = match readable.get(&repo) {
-                Some(&allowed) => allowed,
-                None => {
-                    let allowed = session
-                        .repository(&repo.0, &repo.1)
-                        .await
-                        .is_ok_and(|r| r.permissions.is_some_and(|p| p.pull));
-                    readable.insert(repo, allowed);
-                    allowed
-                }
-            };
-            if allowed {
-                resolved.insert(key, token);
-            } else {
+        let mut resolved: HashMap<(MediaTarget, String), String> = HashMap::new();
+        let mut to_fetch: Vec<((MediaTarget, String), i64)> = Vec::new();
+        for key in keys {
+            let Some(repo_id) = access[&(key.0.owner.clone(), key.0.repo.clone())] else {
+                // The caller can't read the repository now, so no cached copy stands in for it.
                 self.forget(user_hash, &key.0, &key.1);
-                if session.take_media_fetch() {
-                    to_fetch.push(key);
+                continue;
+            };
+            match self.get_for_user(user_hash, &key.0, &key.1, now) {
+                // A cached image counts only for the repository it came from, so one moved away
+                // and replaced at its old path can't vouch for it.
+                UserLookup::Hit(token, cached_repo) if cached_repo == repo_id => {
+                    resolved.insert(key, token);
+                }
+                UserLookup::Rejected => {}
+                UserLookup::Hit(..) | UserLookup::Miss => {
+                    self.forget(user_hash, &key.0, &key.1);
+                    if session.take_media_fetch() {
+                        to_fetch.push((key, repo_id));
+                    }
                 }
             }
         }
 
         if !to_fetch.is_empty() {
             let max_image_bytes = self.max_image_bytes;
-            let slots = &self.fetch_slots;
-            let fetched = stream::iter(to_fetch.into_iter().map(
-                |(target, original_url)| async move {
-                    // Waiting for a gateway-wide slot counts against the fetch's own time.
-                    let fetch = async {
-                        let _slot = slots
-                            .acquire()
-                            .await
-                            .map_err(|_| MediaBytesError::Transient)?;
-                        fetch_target(session, &target, max_image_bytes).await
-                    };
-                    let fetched = tokio::time::timeout(MEDIA_FETCH_TIMEOUT, fetch)
-                        .await
-                        .unwrap_or(Err(MediaBytesError::Transient));
-                    let outcome = match fetched {
+            let fetched = stream::iter(to_fetch.into_iter().map(|(key, repo_id)| async move {
+                // A gateway-wide slot covers the download until its bytes are cached or dropped,
+                // so a finished download never waits outside the caps. Waiting for the slot
+                // counts against the fetch's own time.
+                let work = async {
+                    let _slot = self.fetch_slots.acquire().await.ok()?;
+                    let outcome = fetch_target(session, &key.0, max_image_bytes).await;
+                    let at = Instant::now();
+                    match outcome {
                         Ok(bytes) => match sniff_image(&bytes) {
-                            Some(content_type) => Ok((original_url, content_type, bytes)),
-                            None => Err((true, original_url)),
+                            Some(content_type) => self.insert_for_user(
+                                user_hash,
+                                key.0.clone(),
+                                repo_id,
+                                content_type,
+                                bytes,
+                                key.1.clone(),
+                                at,
+                            ),
+                            None => {
+                                self.insert_rejected(user_hash, key.0.clone(), key.1.clone(), at);
+                                None
+                            }
                         },
                         Err(MediaBytesError::ImageTooLarge | MediaBytesError::Rejected) => {
-                            Err((true, original_url))
+                            self.insert_rejected(user_hash, key.0.clone(), key.1.clone(), at);
+                            None
                         }
                         // Transient upstream errors and per-request media budget exhaustion are
                         // never negatively cached.
-                        Err(MediaBytesError::BudgetExhausted | MediaBytesError::Transient) => {
-                            Err((false, original_url))
-                        }
-                    };
-                    (target, outcome)
-                },
-            ))
+                        Err(MediaBytesError::BudgetExhausted | MediaBytesError::Transient) => None,
+                    }
+                };
+                let token = tokio::time::timeout(MEDIA_FETCH_TIMEOUT, work)
+                    .await
+                    .ok()
+                    .flatten();
+                (key, token)
+            }))
             .buffer_unordered(MEDIA_FETCH_CONCURRENCY)
             .collect::<Vec<_>>()
             .await;
-
-            let inserted_at = Instant::now();
-            for (target, outcome) in fetched {
-                match outcome {
-                    Ok((original_url, content_type, bytes)) => {
-                        if let Some(token) = self.insert_for_user(
-                            user_hash,
-                            target.clone(),
-                            content_type,
-                            bytes,
-                            original_url.clone(),
-                            inserted_at,
-                        ) {
-                            resolved.insert((target, original_url), token);
-                        }
-                    }
-                    Err((true, original_url)) => {
-                        self.insert_rejected(user_hash, target, original_url, inserted_at)
-                    }
-                    Err((false, _)) => {}
+            for (key, token) in fetched {
+                if let Some(token) = token {
+                    resolved.insert(key, token);
                 }
             }
         }
@@ -1687,6 +1707,7 @@ mod tests {
             .insert_for_user(
                 user_a,
                 target.clone(),
+                1,
                 "image/png",
                 PNG_BYTES.to_vec(),
                 orig.into(),
@@ -1696,7 +1717,7 @@ mod tests {
         // Same user reuses token; different user does not see it.
         assert!(matches!(
             store.get_for_user(user_a, &target, orig, now + Duration::from_secs(10)),
-            UserLookup::Hit(ref tok) if tok == &tok_a
+            UserLookup::Hit(ref tok, 1) if tok == &tok_a
         ));
         assert!(matches!(
             store.get_for_user(user_b, &target, orig, now + Duration::from_secs(10)),
@@ -1733,7 +1754,8 @@ mod tests {
             store.restore_markdown_at(&rewritten, user_b, &base, now + Duration::from_secs(120));
         assert_eq!(restored_b, Err(Unrestorable));
 
-        // Eviction by byte budget (max_cache_bytes = 24, PNG_BYTES = 16 bytes).
+        // Byte budget (max_cache_bytes = 24, PNG_BYTES = 16 bytes): a link handed out moments ago
+        // is never evicted, so the second image isn't cached.
         let target2 = MediaTarget {
             path: vec!["b.png".into()],
             ..target.clone()
@@ -1742,30 +1764,26 @@ mod tests {
             .insert_for_user(
                 user_a,
                 target.clone(),
+                1,
                 "image/png",
                 PNG_BYTES.to_vec(),
                 orig.into(),
                 now + Duration::from_secs(70),
             )
             .expect("t1");
-        let t2 = store
-            .insert_for_user(
-                user_a,
-                target2,
-                "image/png",
-                PNG_BYTES.to_vec(),
-                orig.into(),
-                now + Duration::from_secs(71),
-            )
-            .expect("t2");
+        let t2 = store.insert_for_user(
+            user_a,
+            target2,
+            1,
+            "image/png",
+            PNG_BYTES.to_vec(),
+            orig.into(),
+            now + Duration::from_secs(71),
+        );
+        assert!(t2.is_none());
         assert!(
             store
                 .lookup_at(&t1, now + Duration::from_secs(72))
-                .is_none()
-        );
-        assert!(
-            store
-                .lookup_at(&t2, now + Duration::from_secs(72))
                 .is_some()
         );
     }
@@ -1863,6 +1881,7 @@ mod tests {
                 .insert_for_user(
                     user,
                     png_target(&format!("{i}.png")),
+                    1,
                     "image/png",
                     PNG_BYTES.to_vec(),
                     orig,
@@ -1914,6 +1933,7 @@ mod tests {
             .insert_for_user(
                 user,
                 target.clone(),
+                1,
                 "image/png",
                 PNG_BYTES.to_vec(),
                 angle.into(),
@@ -1928,6 +1948,7 @@ mod tests {
             .insert_for_user(
                 user,
                 target,
+                1,
                 "image/png",
                 PNG_BYTES.to_vec(),
                 escaped.into(),
@@ -1957,6 +1978,7 @@ mod tests {
             .insert_for_user(
                 user,
                 target.clone(),
+                1,
                 "image/png",
                 PNG_BYTES.to_vec(),
                 orig.into(),
@@ -1966,7 +1988,7 @@ mod tests {
         store.insert_rejected(user, target.clone(), orig.into(), now);
         assert!(matches!(
             store.get_for_user(user, &target, orig, now),
-            UserLookup::Hit(ref t) if t == &token
+            UserLookup::Hit(ref t, 1) if t == &token
         ));
     }
 
@@ -2050,8 +2072,8 @@ mod tests {
     #[test]
     fn a_full_cache_evicts_the_least_recently_used_image() {
         let store = MediaStore::with_limits(
-            Duration::from_secs(60),
-            Duration::from_secs(300),
+            Duration::from_secs(600),
+            Duration::from_secs(900),
             1024,
             1024,
             2,
@@ -2064,6 +2086,7 @@ mod tests {
                 .insert_for_user(
                     user,
                     png_target(name),
+                    1,
                     "image/png",
                     PNG_BYTES.to_vec(),
                     orig,
@@ -2072,19 +2095,19 @@ mod tests {
                 .expect("insert")
         };
         let a = insert("a.png", 0);
-        let b = insert("b.png", 1);
+        let b = insert("b.png", 100);
         // A read hands out A again, so B is now the least recently used.
         assert!(matches!(
             store.get_for_user(
                 user,
                 &png_target("a.png"),
                 "https://forge.test/o/r/raw/branch/main/a.png",
-                now + Duration::from_secs(2)
+                now + Duration::from_secs(200)
             ),
-            UserLookup::Hit(ref t) if t == &a
+            UserLookup::Hit(ref t, 1) if t == &a
         ));
-        let c = insert("c.png", 3);
-        let at = now + Duration::from_secs(4);
+        let c = insert("c.png", 300);
+        let at = now + Duration::from_secs(301);
         assert!(store.is_live(&a, at));
         assert!(!store.is_live(&b, at));
         assert!(store.is_live(&c, at));
@@ -2102,23 +2125,25 @@ mod tests {
         );
         let now = Instant::now();
         let user = [6u8; 32];
-        let insert = |name: &str| {
+        let insert = |name: &str, at: u64| {
             store.insert_for_user(
                 user,
                 png_target(name),
+                1,
                 "image/png",
                 PNG_BYTES.to_vec(),
                 format!("https://forge.test/o/r/raw/branch/main/{name}"),
-                now,
+                now + Duration::from_secs(at),
             )
         };
-        let a = insert("a.png").expect("a");
+        let a = insert("a.png", 0).expect("a");
         // A slow reader is still being sent A.
         let reading = store.lookup_at(&a, now).expect("a is cached");
-        // B would evict A, but A's bytes stay in memory until that reader is done: B isn't cached.
-        assert!(insert("b.png").is_none());
+        // Later, B would evict A, but A's bytes stay in memory until that reader is done: B isn't
+        // cached.
+        assert!(insert("b.png", 100).is_none());
         drop(reading);
-        assert!(insert("b.png").is_some());
+        assert!(insert("b.png", 100).is_some());
         let inner = store.inner.lock().unwrap();
         assert_eq!(inner.resident.load(Ordering::Relaxed), PNG_BYTES.len());
     }
