@@ -144,8 +144,8 @@ const GRAPHQL_FLAGS: &[&str] = &[
 /// A GraphQL query (`gh api graphql --hostname <host> -f query=<document>`, variables as `-f` or
 /// `-F`), which the gateway answers since #88: ChatGPT's PR card and pane send it bare, and
 /// scripts written for gh add [`GRAPHQL_FLAGS`]' output flags. A query only: a document naming
-/// `mutation` or `subscription`, or read from a file the shim can't see (`-F query=@path`), keeps
-/// the built-in path, as does any other `api` flag.
+/// `mutation` or `subscription`, or a field gh would read from a file or stdin, which the shim
+/// can't see (`-F query=@path`, `-F n=@-`), keeps the built-in path, as does any other `api` flag.
 fn reads_graphql(invocation: &Invocation) -> bool {
     let fields = |name: &str| invocation.flags.get(name).into_iter().flatten();
     let query = fields("raw-field")
@@ -166,7 +166,11 @@ fn reads_graphql(invocation: &Invocation) -> bool {
         && invocation
             .flag("method")
             .is_none_or(|method| method.eq_ignore_ascii_case("POST"))
-        && !fields("field").any(|field| field.starts_with("query=@"))
+        && !fields("field").any(|field| {
+            field
+                .split_once('=')
+                .is_some_and(|(_, value)| value.starts_with('@'))
+        })
         && matches!(query.as_slice(), [document] if !operation(document))
 }
 
@@ -553,6 +557,18 @@ mod tests {
             &["api", "graphql", "-f", "query=mutation{x}"][..],
             &["api", "graphql", "-f", "query=subscription{x}"][..],
             &["api", "graphql", "-F", "query=@doc.graphql"][..],
+            // A variable read from a file or stdin, with or without an output flag (sol-r1#3).
+            &["api", "graphql", "-f", "query={a}", "-F", "n=@n.txt"][..],
+            &[
+                "api",
+                "graphql",
+                "-f",
+                "query={a}",
+                "-F",
+                "n=@-",
+                "--jq",
+                ".data",
+            ][..],
             &["api", "graphql", "-f", "owner=o"][..],
             &["api", "graphql", "-f", "query={a}", "-f", "query={b}"][..],
             &["api", "graphql", "-f", "query={a}", "-X", "GET"][..],
