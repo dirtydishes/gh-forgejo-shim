@@ -55,6 +55,9 @@ pub struct Launch<'a> {
     pub look_up_logins: bool,
     /// The environment edits for gh, given the run directory.
     pub edits: Box<dyn FnOnce(&Path) -> Edits + 'a>,
+    /// A `gh api --paginate` call: the gateway refuses a page asked for twice in a row
+    /// ([`gateway::refuse_repeated_pages`]).
+    pub paginates: bool,
 }
 
 const SIGNALS: [Signal; 4] = [Signal::INT, Signal::QUIT, Signal::TERM, Signal::HUP];
@@ -138,6 +141,7 @@ pub fn run(launch: Launch<'_>) -> i32 {
             build: launch.hosts_yml,
             look_up_logins: launch.look_up_logins,
         },
+        launch.paginates,
         &run_dir,
         &caught,
     ));
@@ -181,6 +185,7 @@ async fn serve_gh(
     args: &[OsString],
     gateway_hosts: Vec<GatewayHost>,
     hosts_yml: HostsYml<'_>,
+    paginates: bool,
     run_dir: &RunDir,
     caught: &AtomicUsize,
 ) -> Outcome {
@@ -198,6 +203,7 @@ async fn serve_gh(
         }
     };
     let (router, clients) = match gateway::router(gateway_hosts) {
+        Ok((router, clients)) if paginates => (gateway::refuse_repeated_pages(router), clients),
         Ok(built) => built,
         Err(error) => {
             return Outcome::Code(fail(1, &format!("could not set up the gateway: {error}")))

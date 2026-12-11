@@ -47,6 +47,7 @@ pub fn launch(
         expect_real,
         all_hosts,
         look_up_logins,
+        paginates,
         mut extra_edits,
     } = Plan::for_invocation(routed, host, env);
     let reason = decision.reason.as_str();
@@ -315,6 +316,7 @@ pub fn launch(
             edits.extend(extra_edits);
             edits
         }),
+        paginates,
     });
     // What the gateway lacked or failed during the call, kept for the next usage report if reports
     // are on.
@@ -486,6 +488,8 @@ struct Plan {
     /// `auth status` shows each account, from `user` in `hosts.yml`, and `auth token --user`
     /// finds its token under `users.<login>` (§3).
     look_up_logins: bool,
+    /// `gh api --paginate` (pflag's bool, last occurrence): the gateway refuses a repeated page.
+    paginates: bool,
     extra_edits: Edits,
 }
 
@@ -515,6 +519,7 @@ impl Plan {
             look_up_logins: status
                 || (command == "auth token"
                     && routed.flag("user").is_some_and(|user| !user.is_empty())),
+            paginates: command == "api" && routed.flag("paginate") == Some("true"),
             extra_edits,
         }
     }
