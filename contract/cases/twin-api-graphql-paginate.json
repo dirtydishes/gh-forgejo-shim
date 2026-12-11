@@ -1,0 +1,34 @@
+{
+  "id": "twin-api-graphql-paginate",
+  "kind": "twin",
+  "repo": "dirtydishes/gfj-oracle",
+  "setup": {
+    "branch": "twin/api-graphql-paginate",
+    "pr": true,
+    "comments": 3
+  },
+  "argv": [
+    "api",
+    "graphql",
+    "--hostname",
+    "forge.test",
+    "--paginate",
+    "-f",
+    "query=query($owner:String!,$name:String!,$number:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){comments(first:1,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{body}}}}}",
+    "-f",
+    "owner=dirtydishes",
+    "-f",
+    "name=gfj-oracle",
+    "-F",
+    "number={pr}",
+    "--jq",
+    ".data.repository.pullRequest.comments.nodes[].body"
+  ],
+  "expect": {
+    "exit": 0,
+    "stdout": "twin 1\\ntwin 2\\ntwin 3\\n",
+    "stderr": ""
+  },
+  "state": [],
+  "normalize": []
+}

@@ -1,0 +1,33 @@
+{
+  "id": "twin-api-graphql-slurp",
+  "kind": "twin",
+  "repo": "dirtydishes/gfj-oracle",
+  "setup": {
+    "branch": "twin/api-graphql-slurp",
+    "pr": true,
+    "comments": 2
+  },
+  "argv": [
+    "api",
+    "graphql",
+    "--hostname",
+    "forge.test",
+    "--paginate",
+    "--slurp",
+    "-f",
+    "query=query($owner:String!,$name:String!,$number:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){comments(first:1,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{body}}}}}",
+    "-f",
+    "owner=dirtydishes",
+    "-f",
+    "name=gfj-oracle",
+    "-F",
+    "number={pr}"
+  ],
+  "expect": {
+    "exit": 0,
+    "stdout": "\\[\\{\"data\":\\{\"repository\":\\{\"pullRequest\":\\{\"comments\":\\{\"pageInfo\":\\{\"hasNextPage\":true,\"endCursor\":\"[A-Za-z0-9+/=]+\"\\},\"nodes\":\\[\\{\"body\":\"twin 1\"\\}\\]\\}\\}\\}\\}\\},\\{\"data\":\\{\"repository\":\\{\"pullRequest\":\\{\"comments\":\\{\"pageInfo\":\\{\"hasNextPage\":false,\"endCursor\":\"[A-Za-z0-9+/=]+\"\\},\"nodes\":\\[\\{\"body\":\"twin 2\"\\}\\]\\}\\}\\}\\}\\}\\]\\n?",
+    "stderr": ""
+  },
+  "state": [],
+  "normalize": []
+}

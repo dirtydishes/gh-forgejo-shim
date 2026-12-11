@@ -41,10 +41,12 @@ TWIN_COMMANDS = {
     # The case's own label, on its own issue or pull request, or listed by a search for it.
     ("issue", "edit"): {"--add-label", "--remove-label"},
     ("label", "list"): {"--search", "--json", "--jq", "--sort", "--order", "--limit"},
-    # ChatGPT's PR card shape: a GraphQL query about the case's own PR (`-F number={pr}`).
-    ("api", "graphql"): {"--hostname", "-f", "-F"},
+    # A GraphQL query about the case's own PR (`-F number={pr}`): ChatGPT's PR card shape, and
+    # what gh does to the reply itself (a filter, a template, every page).
+    ("api", "graphql"): {"--hostname", "-f", "-F", "--jq", "--template", "--paginate", "--slurp"},
 }
-BOOL_FLAGS = {"--draft", "--merge", "--squash", "--rebase", "--auto", "--undo", "--delete-branch"}
+BOOL_FLAGS = {"--draft", "--merge", "--squash", "--rebase", "--auto", "--undo", "--delete-branch", "--paginate",
+              "--slurp"}
 PLACEHOLDERS = {"{pr}", "{branch}", "{run}", "{issue}"}
 ISSUE_SELECT = "select(.number == {issue})"
 # The selector each command takes; `run list` takes `--branch {branch}` instead.
@@ -55,7 +57,9 @@ STATE_PATH = re.compile(r"(pulls|issues)/\{pr\}(/comments|/timeline)?|issues/\{p
 # Label flags name the case's own label, or one made from its name that no case creates.
 LABEL_FLAGS = {"--add-label", "--remove-label", "--search"}
 SETUP = {"branch", "pr", "base", "draft", "closed", "protect", "status", "workflow", "issue", "label",
-         "protect_head", "fork", "agit"}
+         "protect_head", "fork", "agit", "comments"}
+# The most comments a case may put on its own pull request: enough for a few pages of one.
+MAX_COMMENTS = 5
 # The organization a `fork` case forks into, then deletes its fork from.
 FORK_OWNER = "gfj-forks"
 # The workflow a `workflow` case needs on main: the gateway names a run's workflow from the
@@ -158,6 +162,10 @@ def validate(case):
             raise ValueError(f"setup.{flag} is true or false")
     if (setup.get("draft") or setup.get("closed")) and not setup.get("pr"):
         raise ValueError("setup.draft and setup.closed need setup.pr")
+    comments = setup.get("comments")
+    if comments is not None and (isinstance(comments, bool) or not isinstance(comments, int)
+                                 or not 1 <= comments <= MAX_COMMENTS or not setup.get("pr")):
+        raise ValueError(f"setup.comments is 1 to {MAX_COMMENTS} comments on the case's own pull request (setup.pr)")
     if setup.get("fork") and (not setup.get("pr") or setup.get("closed") or setup.get("protect_head")):
         raise ValueError("setup.fork needs setup.pr, and takes no closed or protect_head")
     # An AGit PR's head is no branch of the base at all (the gateway's #122).
@@ -307,6 +315,9 @@ def prepare(case, home, token):
             request(base, token, "PATCH", f"pulls/{pr['number']}", {"state": "open"})
         if setup.get("closed"):
             request(base, token, "PATCH", f"pulls/{pr['number']}", {"state": "closed"})
+        # `twin 1`, `twin 2`, ...: something a case can page through, in the order made.
+        for count in range(1, setup.get("comments", 0) + 1):
+            request(base, token, "POST", f"issues/{pr['number']}/comments", {"body": f"twin {count}"})
         # Forgejo checks a new PR's mergeability in the background, and a merge sent before it
         # finishes gets "Pull Request has merge conflicts" (the gateway's #174). Wait for it, as
         # seed.py does. A fork case's head is gone on purpose, so it never gets there.
