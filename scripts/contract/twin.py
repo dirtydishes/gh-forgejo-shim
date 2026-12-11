@@ -163,7 +163,7 @@ def validate(case):
     if (setup.get("draft") or setup.get("closed")) and not setup.get("pr"):
         raise ValueError("setup.draft and setup.closed need setup.pr")
     comments = setup.get("comments")
-    if comments is not None and (isinstance(comments, bool) or not isinstance(comments, int)
+    if "comments" in setup and (isinstance(comments, bool) or not isinstance(comments, int)
                                  or not 1 <= comments <= MAX_COMMENTS or not setup.get("pr")):
         raise ValueError(f"setup.comments is 1 to {MAX_COMMENTS} comments on the case's own pull request (setup.pr)")
     if setup.get("fork") and (not setup.get("pr") or setup.get("closed") or setup.get("protect_head")):
