@@ -1,5 +1,6 @@
-//! The GraphQL endpoint writes GitHub's response shape: data as the schema built it, and each
-//! error with its `type` at the top and a `path`, without `extensions`. The report's document
+//! The GraphQL endpoint writes GitHub's response shape: data as the schema built it, its keys in
+//! the document's order, and each error with its `type` at the top and a `path`, without
+//! `extensions`. The report's document
 //! (an issue body under 1,000 aliases) is refused before anything reaches Forgejo but the viewer.
 use axum::{Json, Router, routing::get};
 use fga_core::{forgejo::Forgejo, map::WipPrefixes};
@@ -75,23 +76,38 @@ async fn data_and_errors_keep_githubs_shape() {
     assert!(error.get("extensions").is_none(), "{error}");
 }
 
-/// Every object's keys come sorted, whatever order the document asks for them in: the bytes are
-/// those of the response re-encoded through serde_json's sorted map.
+/// Every object's keys come in the order the document selects them, as GitHub writes them and
+/// the GraphQL specification asks. gh's `--paginate` depends on it: it takes its next cursor from
+/// the first `pageInfo` in the body, so a document that selects a connection's `pageInfo` ahead
+/// of its `nodes` must get it back ahead of any `pageInfo` inside them.
 #[tokio::test]
-async fn object_keys_are_written_sorted() {
+async fn object_keys_keep_the_document_s_order() {
     let addr = gateway().await;
 
-    let (status, body) =
-        graphql_text(addr, "{viewer{name login id} __typename unknownField}").await;
+    let (status, body) = graphql_text(addr, "{viewer{name login id} __typename}").await;
 
     assert_eq!(status, 200);
-    let sorted = serde_json::to_string(&serde_json::from_str::<Value>(&body).unwrap()).unwrap();
-    assert_eq!(body, sorted);
-    let (_, body) = graphql_text(addr, "{viewer{name login id} __typename}").await;
-    assert!(body.contains(r#""viewer":{"id":"#), "{body}");
+    let viewer: Value = serde_json::from_str(&body).unwrap();
+    let viewer = &viewer["data"]["viewer"];
     assert_eq!(
         body,
-        serde_json::to_string(&serde_json::from_str::<Value>(&body).unwrap()).unwrap()
+        format!(
+            r#"{{"data":{{"viewer":{{"name":{},"login":"e2e","id":{}}},"__typename":"Query"}}}}"#,
+            viewer["name"], viewer["id"]
+        )
+    );
+    // An alias is the key, and a field a fragment adds takes its place in the selection.
+    let (_, body) = graphql_text(
+        addr,
+        "{viewer{z:login ...More a:login}} fragment More on User{id login}",
+    )
+    .await;
+    assert_eq!(
+        body,
+        format!(
+            r#"{{"data":{{"viewer":{{"z":"e2e","id":{},"login":"e2e","a":"e2e"}}}}}}"#,
+            viewer["id"]
+        )
     );
 }
 
