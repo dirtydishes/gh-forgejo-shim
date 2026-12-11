@@ -55,6 +55,11 @@ trait ForgejoApi {
         repo: &ForgejoRepoRef,
         sha: &str,
     ) -> ForgejoResult<Vec<CommitStatus>>;
+    fn list_statuses_by_sha(
+        &self,
+        repo: &ForgejoRepoRef,
+        sha: &str,
+    ) -> ForgejoResult<Vec<CommitStatus>>;
     fn get_branch_protection(
         &self,
         repo: &ForgejoRepoRef,
@@ -155,6 +160,14 @@ impl ForgejoApi for ForgejoClient {
         sha: &str,
     ) -> ForgejoResult<Vec<CommitStatus>> {
         ForgejoClient::list_check_statuses(self, repo, sha)
+    }
+
+    fn list_statuses_by_sha(
+        &self,
+        repo: &ForgejoRepoRef,
+        sha: &str,
+    ) -> ForgejoResult<Vec<CommitStatus>> {
+        ForgejoClient::list_statuses_by_sha(self, repo, sha)
     }
 
     fn get_branch_protection(
@@ -2585,9 +2598,10 @@ impl<'a> PullEnricher<'a> {
         if !full_commit_id(&source.head.sha) || !full_commit_id(&source.base.sha) {
             return Ok(MergeStateStatus::Unknown);
         }
+        // By SHA, so a branch or tag named like the head can't stand in for it.
         let statuses = self
             .client
-            .list_check_statuses(self.repo, &source.head.sha)?;
+            .list_statuses_by_sha(self.repo, &source.head.sha)?;
         let public = format!("https://{}/", self.repo.host)
             .parse::<reqwest::Url>()
             .map_err(|error| ShimError::new(format!("invalid Forgejo public URL: {error}")))?;
@@ -3223,8 +3237,20 @@ mod tests {
             sha: &str,
         ) -> ForgejoResult<Vec<CommitStatus>> {
             self.read(repo);
+            // `commits/{ref}/statuses`, which resolves a branch or tag before the SHA.
+            self.merge_reads.borrow_mut().push("statuses_by_ref");
+            assert_eq!(sha, "abc123");
+            Ok(self.check_statuses.clone())
+        }
+
+        fn list_statuses_by_sha(
+            &self,
+            repo: &ForgejoRepoRef,
+            sha: &str,
+        ) -> ForgejoResult<Vec<CommitStatus>> {
+            self.read(repo);
             self.merge_reads.borrow_mut().push("statuses");
-            assert!([HEAD_SHA, "abc123"].contains(&sha), "{sha}");
+            assert_eq!(sha, HEAD_SHA);
             if self.statuses_fail {
                 return Err(ForgejoError::new("Forgejo API request failed: timed out"));
             }
