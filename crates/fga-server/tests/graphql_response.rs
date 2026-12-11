@@ -10,12 +10,24 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 
 async fn gateway() -> SocketAddr {
-    let upstream = Router::new().route(
-        "/api/v1/user",
-        get(|| async {
-            Json(json!({"id":1,"login":"e2e","full_name":"","avatar_url":"https://forge.test/a"}))
-        }),
-    );
+    let upstream = Router::new()
+        .route(
+            "/api/v1/user",
+            get(|| async {
+                Json(json!({"id":1,"login":"e2e","full_name":"","avatar_url":"https://forge.test/a"}))
+            }),
+        )
+        // A repository Forgejo is slow to send: its field finishes after the viewer's, which
+        // the session already holds.
+        .route(
+            "/api/v1/repos/o/r",
+            get(|| async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let owner = json!({"id":1,"login":"e2e","full_name":"","avatar_url":"https://forge.test/a"});
+                Json(json!({"id":1,"name":"r","full_name":"o/r","owner":owner,"private":false,
+                    "html_url":"","default_branch":"main","fork":false,"archived":false}))
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
@@ -108,6 +120,17 @@ async fn object_keys_keep_the_document_s_order() {
             r#"{{"data":{{"viewer":{{"z":"e2e","id":{},"login":"e2e","a":"e2e"}}}}}}"#,
             viewer["id"]
         )
+    );
+    // async-graphql adds sibling fields as they finish: the slow field, selected first, lands
+    // last unless the gateway puts it back (sol-r1#1 on #416).
+    let (_, body) = graphql_text(
+        addr,
+        r#"{slow:repository(owner:"o",name:"r"){name} viewer{login}}"#,
+    )
+    .await;
+    assert_eq!(
+        body,
+        r#"{"data":{"slow":{"name":"r"},"viewer":{"login":"e2e"}}}"#
     );
 }
 
