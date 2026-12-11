@@ -1,3 +1,23 @@
+# gh-forgejo-shim v0.7.3
+
+In server mode, replace the media location you took from the 0.7.2
+[nginx locations snippet](../packaging/gateway/nginx/fga-locations.conf), or paste it now if you
+held off. The wrapper and the gateway have no other changes; both ship as 0.7.3, and the gateway
+image is `ghcr.io/dirtydishes/fga-server:0.7.3`.
+
+- **The nginx snippet's media location no longer takes a proxy host offline.** 0.7.2 sent that
+  location's error log to `/dev/stderr`, which nginx can't open where its own output is a socket.
+  In Nginx Proxy Manager's Advanced field, the config test then failed and Nginx Proxy Manager took
+  the whole proxy host, forge included, offline. The location now writes only emergencies with
+  `error_log stderr emerg;`, which uses the error output nginx already has and opens no path, so
+  image links still stay out of both logs. (`/dev/null` would be handed to nginx's worker user each
+  time logs are reopened.) A test checks the snippet names no device in a log directive (#412).
+  Including the snippet makes nginx leave its standard error where it is instead of sending it to
+  the main error log, so stray output from modules goes to the journal or the container's log;
+  nginx's own log lines don't change.
+
+The v0.7.2 notes follow.
+
 # gh-forgejo-shim v0.7.2
 
 Upgrade both the wrapper and the gateway. The gateway image is
