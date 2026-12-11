@@ -1,6 +1,7 @@
 //! The gateway inside a launched call (launcher spec §5): the fga-server router, one `Host` per
 //! served host, behind a unix listener that only the launcher's own uid can use.
 
+use std::collections::HashSet;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -73,15 +74,17 @@ pub fn router(hosts: Vec<GatewayHost>) -> Result<(Router, Vec<Forgejo>), String>
 /// limit, so the gateway still answers an oversized body with its own refusal.
 const MAX_PAGE_BODY: usize = 1024 * 1024;
 
-/// For `gh api graphql --paginate`: refuses a GraphQL request whose body repeats the one before
-/// it. gh sends each reply's `pageInfo.endCursor` back as `$endCursor`, and paging that moves on
-/// never sends one cursor twice. The same body twice means the query's first `pageInfo` belongs
-/// to a connection `$endCursor` doesn't page, and gh would ask for that page again until stopped;
-/// on GitHub only the rate limit ends it, and a forge may have none (parallax sol-r1#2 on #416).
+/// For `gh api graphql --paginate`: refuses a GraphQL request whose body repeats any earlier one
+/// in the call. gh sends each reply's `pageInfo.endCursor` back as `$endCursor`, and paging that
+/// moves on never sends one cursor twice. A body seen before means the query's first `pageInfo`
+/// doesn't follow the connection `$endCursor` pages, so gh would go round the same pages, one or
+/// several, until stopped; on GitHub only the rate limit ends it, and a forge may have none
+/// (parallax sol-r1#2, sol-r2#3 on #416). Each page has a new body, so the set grows with the
+/// pages, as gh's own output does.
 pub fn refuse_repeated_pages(router: Router) -> Router {
-    let last: Arc<Mutex<Option<Bytes>>> = Arc::default();
+    let seen: Arc<Mutex<HashSet<Bytes>>> = Arc::default();
     router.layer(middleware::from_fn(move |request: Request, next: Next| {
-        let last = last.clone();
+        let seen = seen.clone();
         async move {
             if request.method() != Method::POST || request.uri().path() != "/api/graphql" {
                 return next.run(request).await;
@@ -90,12 +93,10 @@ pub fn refuse_repeated_pages(router: Router) -> Router {
             let Ok(body) = to_bytes(body, MAX_PAGE_BODY).await else {
                 return StatusCode::PAYLOAD_TOO_LARGE.into_response();
             };
-            let repeated = {
-                let mut last = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let repeated = last.as_ref() == Some(&body);
-                *last = Some(body.clone());
-                repeated
-            };
+            let repeated = !seen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(body.clone());
             if repeated {
                 return Json(serde_json::json!({
                     "data": null,
