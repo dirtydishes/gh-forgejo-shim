@@ -2580,6 +2580,11 @@ impl<'a> PullEnricher<'a> {
                 false,
             ));
         }
+        // Forgejo gives a deleted base branch an empty SHA until it closes the PR, and every
+        // read below trusts the PR's commits, so anything but full commit IDs reads UNKNOWN.
+        if !full_commit_id(&source.head.sha) || !full_commit_id(&source.base.sha) {
+            return Ok(MergeStateStatus::Unknown);
+        }
         let statuses = self
             .client
             .list_check_statuses(self.repo, &source.head.sha)?;
@@ -2652,6 +2657,14 @@ impl<'a> PullEnricher<'a> {
             .insert(branch.to_string(), protection.clone());
         Ok(protection)
     }
+}
+
+/// Whether `sha` is a whole SHA-1 or SHA-256 commit ID in the lowercase hex Forgejo writes.
+fn full_commit_id(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64)
+        && sha
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// gh's name for a merge state.
@@ -3211,7 +3224,7 @@ mod tests {
         ) -> ForgejoResult<Vec<CommitStatus>> {
             self.read(repo);
             self.merge_reads.borrow_mut().push("statuses");
-            assert_eq!(sha, "abc123");
+            assert!([HEAD_SHA, "abc123"].contains(&sha), "{sha}");
             if self.statuses_fail {
                 return Err(ForgejoError::new("Forgejo API request failed: timed out"));
             }
@@ -3263,7 +3276,7 @@ mod tests {
             head: &str,
         ) -> ForgejoResult<bool> {
             self.merge_reads.borrow_mut().push("compare");
-            assert_eq!((base, head), ("def456", "abc123"));
+            assert_eq!((base, head), (BASE_SHA, HEAD_SHA));
             if self.compare_fails {
                 return Err(ForgejoError::http(
                     404,
@@ -4203,6 +4216,10 @@ mod tests {
         .expect("valid status")
     }
 
+    /// The head and base commits of [`forgejo_pull`], as full commit IDs.
+    const HEAD_SHA: &str = "abc123abc123abc123abc123abc123abc123abc1";
+    const BASE_SHA: &str = "def456def456def456def456def456def456def4";
+
     /// An open PR #8 as Forgejo's API returns it. Its merge fields are `mergeable`, `merged`,
     /// `merged_at`, `merged_by`, `merge_base` and `merge_commit_sha`: no `merge_state_status`.
     fn forgejo_pull(mergeable: bool) -> Value {
@@ -4217,7 +4234,7 @@ mod tests {
             "merged_at": null,
             "merged_by": null,
             "mergeable": mergeable,
-            "merge_base": "def456",
+            "merge_base": BASE_SHA,
             "merge_commit_sha": null,
             "html_url": "https://git.example.com/owner/repo/pulls/8",
             "user": {
@@ -4226,8 +4243,8 @@ mod tests {
                 "full_name": "Alice Example",
                 "avatar_url": "https://git.example.com/avatars/1",
             },
-            "head": {"label": "feature", "ref": "feature", "sha": "abc123", "repo": null},
-            "base": {"label": "main", "ref": "main", "sha": "def456", "repo": null},
+            "head": {"label": "feature", "ref": "feature", "sha": HEAD_SHA, "repo": null},
+            "base": {"label": "main", "ref": "main", "sha": BASE_SHA, "repo": null},
         })
     }
 
@@ -4461,6 +4478,22 @@ mod tests {
         };
 
         assert_eq!(merge_state_of(&client), "UNKNOWN");
+    }
+
+    #[test]
+    fn pr_view_reports_unknown_while_forgejo_still_lists_a_pr_whose_base_was_deleted() {
+        // Until Forgejo closes the PR, it returns it as open and mergeable with an empty base
+        // SHA. An admin's rule list then holds no rule for the base, which looks unprotected.
+        let mut pull = forgejo_pull(true);
+        pull["base"]["sha"] = json!("");
+        let client = as_admin(FakeApi {
+            pulls: vec![pull],
+            check_statuses: vec![check_status("success")],
+            ..FakeApi::default()
+        });
+
+        assert_eq!(merge_state_of(&client), "UNKNOWN");
+        assert!(client.merge_reads.borrow().is_empty());
     }
 
     #[test]
