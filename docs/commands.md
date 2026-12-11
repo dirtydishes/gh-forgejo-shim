@@ -154,6 +154,37 @@ Forgejo labels differ from GitHub's in two ways:
 ([#364](https://github.com/dirtydishes/gh-forgejo-shim/issues/364),
 [#365](https://github.com/dirtydishes/gh-forgejo-shim/issues/365)).
 
+## API
+
+Pass `--hostname <your forge host>` to every `gh api` call. The wrapper serves three endpoints:
+
+- `gh api user`.
+- `gh api rate_limit`, with `--jq` and `--include`.
+- `gh api graphql` with one query as `-f query=…` and its variables as `-f` or `-F`. gh formats
+  the reply with `--jq` or `--template`. With `--paginate`, gh sends the query again for each
+  page, as on GitHub: the query takes an `$endCursor: String` variable and selects
+  `pageInfo { hasNextPage endCursor }` from the connection it pages. `--slurp` wraps the pages in
+  one array.
+
+```sh
+gh api graphql --hostname forge.example --paginate \
+  -f owner=me -f name=project -F number=7 \
+  -f query='query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+    repository(owner: $owner, name: $name) {
+      pullRequest(number: $number) {
+        reviewThreads(first: 50, after: $endCursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes { path isResolved }
+        }
+      }
+    }
+  }' --jq '.data.repository.pullRequest.reviewThreads.nodes[].path'
+```
+
+A mutation, a query read from a file (`-F query=@file`), any other `gh api` flag and any other
+endpoint fail with `"gh api" is not supported for Forgejo host <host> yet`
+([#189](https://github.com/dirtydishes/gh-forgejo-shim/issues/189)).
+
 ## JSON output
 
 For `--json`, the shim emits GitHub-shaped subsets when Forgejo data is available.
