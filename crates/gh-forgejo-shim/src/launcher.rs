@@ -124,10 +124,28 @@ const LAUNCH_FLAGS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// ChatGPT's PR card and pane (`gh api graphql --hostname <host> -f query=<document>`, variables as
-/// `-f` or `-F`), which the gateway answers since #88. A query only: a document naming `mutation`
-/// or `subscription`, or read from a file the shim can't see (`-F query=@path`), keeps the
-/// built-in path, as does any other `api` flag.
+/// The `api graphql` flags that launch. The first four say what gh sends: ChatGPT's shape. The
+/// rest are what gh does to the answer itself: `--jq` and `--template` format it, and
+/// `--paginate` sends the document again with the reply's `pageInfo.endCursor` as `$endCursor`
+/// until `hasNextPage` is false, which the gateway's cursors serve; `--slurp` wraps those pages
+/// in one array. gh's own rules for combining them (`--slurp` needs `--paginate` and takes no
+/// filter) reach the user as gh's errors.
+const GRAPHQL_FLAGS: &[&str] = &[
+    "hostname",
+    "raw-field",
+    "field",
+    "method",
+    "jq",
+    "template",
+    "paginate",
+    "slurp",
+];
+
+/// A GraphQL query (`gh api graphql --hostname <host> -f query=<document>`, variables as `-f` or
+/// `-F`), which the gateway answers since #88: ChatGPT's PR card and pane send it bare, and
+/// scripts written for gh add [`GRAPHQL_FLAGS`]' output flags. A query only: a document naming
+/// `mutation` or `subscription`, or read from a file the shim can't see (`-F query=@path`), keeps
+/// the built-in path, as does any other `api` flag.
 fn reads_graphql(invocation: &Invocation) -> bool {
     let fields = |name: &str| invocation.flags.get(name).into_iter().flatten();
     let query = fields("raw-field")
@@ -144,7 +162,7 @@ fn reads_graphql(invocation: &Invocation) -> bool {
         && invocation
             .flags
             .keys()
-            .all(|flag| ["hostname", "raw-field", "field", "method"].contains(&flag.as_str()))
+            .all(|flag| GRAPHQL_FLAGS.contains(&flag.as_str()))
         && invocation
             .flag("method")
             .is_none_or(|method| method.eq_ignore_ascii_case("POST"))
@@ -371,6 +389,28 @@ mod tests {
                 "-X",
                 "POST",
             ][..],
+            // What gh does to the answer itself: a filter, a template, and every page.
+            &["api", "graphql", "-f", "query={a}", "--jq", ".data"][..],
+            &["api", "graphql", "-f", "query={a}", "-q", ".data.a"][..],
+            &["api", "graphql", "-f", "query={a}", "--template", "{{.data}}"][..],
+            &["api", "graphql", "-f", "query={a}", "--paginate"][..],
+            &[
+                "api",
+                "graphql",
+                "--paginate",
+                "--slurp",
+                "-f",
+                "query=query($endCursor:String){a(after:$endCursor){pageInfo{hasNextPage endCursor}}}",
+            ][..],
+            &[
+                "api",
+                "graphql",
+                "--paginate",
+                "-q",
+                ".data.a.nodes[]",
+                "-f",
+                "query=query($endCursor:String){a(after:$endCursor){nodes{b} pageInfo{hasNextPage endCursor}}}",
+            ][..],
             &["issue", "list"][..],
             &[
                 "issue", "list", "-s", "all", "-L", "5", "-A", "me", "-l", "bug",
@@ -515,9 +555,18 @@ mod tests {
             &["api", "graphql", "-F", "query=@doc.graphql"][..],
             &["api", "graphql", "-f", "owner=o"][..],
             &["api", "graphql", "-f", "query={a}", "-f", "query={b}"][..],
-            &["api", "graphql", "-f", "query={a}", "--paginate"][..],
             &["api", "graphql", "-f", "query={a}", "-X", "GET"][..],
             &["api", "graphql", "-f", "query={a}", "-H", "Accept: x"][..],
+            // Flags that change what gh sends or keeps, which no test has run on the gateway.
+            &["api", "graphql", "-f", "query={a}", "--include"][..],
+            &["api", "graphql", "-f", "query={a}", "--silent"][..],
+            &["api", "graphql", "-f", "query={a}", "--verbose"][..],
+            &["api", "graphql", "-f", "query={a}", "--cache", "1h"][..],
+            &["api", "graphql", "-f", "query={a}", "--input", "body.json"][..],
+            &["api", "graphql", "-f", "query={a}", "-p", "corsair"][..],
+            // A mutation stays off with them too.
+            &["api", "graphql", "-f", "query=mutation{x}", "--jq", ".data"][..],
+            &["api", "graphql", "-f", "query=mutation{x}", "--paginate"][..],
             &["api", "/graphql", "-f", "query={a}"][..],
             &["issue", "list", "--milestone", "m1"][..],
             &["issue", "list", "--app", "x"][..],
