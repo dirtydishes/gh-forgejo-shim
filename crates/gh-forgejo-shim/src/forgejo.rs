@@ -525,6 +525,20 @@ impl ForgejoClient {
         ))
     }
 
+    /// Every status on one commit, named by its full ID. Unlike `commits/{ref}/statuses`, this
+    /// route never resolves a branch or tag whose name looks like the SHA.
+    pub fn list_statuses_by_sha(
+        &self,
+        repo: &RepoRef,
+        sha: &str,
+    ) -> ForgejoResult<Vec<CommitStatus>> {
+        self.get_pages(format!(
+            "{}/statuses/{}",
+            self.repo_api_base_url(repo)?,
+            path_segment(sha)?
+        ))
+    }
+
     pub fn get_branch_protection(
         &self,
         repo: &RepoRef,
@@ -1604,6 +1618,32 @@ mod tests {
         ));
         for (index, request) in requests.iter().enumerate() {
             assert_eq!(request.request_line, format!("GET /api/v1/repos/owner/repo/commits/abc%20123/statuses?page={}&limit=50 HTTP/1.1", index + 1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn statuses_by_sha_page_through_the_route_that_takes_the_sha_as_given() -> TestResult {
+        let (host, handle) = start_fake_server(vec![
+            FakeResponse::json(
+                r#"[{"id":1,"context":"ci","status":"failure","target_url":"","description":null,"created_at":"2026-06-01T00:00:00Z","updated_at":"2026-06-01T00:00:00Z"}]"#,
+            ),
+            FakeResponse::json("[]"),
+        ])?;
+        let client = ForgejoClient::new(None).with_scheme("http");
+        let repo = RepoRef::new(host, "owner", "repo");
+        let sha = "abc123abc123abc123abc123abc123abc123abc1";
+        let statuses = client.list_statuses_by_sha(&repo, sha)?;
+        let requests = finish_fake_server(handle)?;
+        assert_eq!(statuses.iter().map(|s| s.id).collect::<Vec<_>>(), [1]);
+        for (index, request) in requests.iter().enumerate() {
+            assert_eq!(
+                request.request_line,
+                format!(
+                    "GET /api/v1/repos/owner/repo/statuses/{sha}?page={}&limit=50 HTTP/1.1",
+                    index + 1
+                )
+            );
         }
         Ok(())
     }
