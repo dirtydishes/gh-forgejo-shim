@@ -922,12 +922,15 @@ fn chatgpt_s_calls_step_aside_when_logged_in_and_api_graphql_launches_otherwise(
 fn a_paginated_query_that_repeats_a_page_is_refused() {
     let _serial = serial();
     let fixture = Fixture::new("http://127.0.0.1:9");
-    // gh's two pages, then the second again; each reply's error type, one a line.
+    // gh's two pages, the second again, a third, then the second once more; each reply's error
+    // type, one a line.
     let gh = fixture.fake_gh(
         r#"token=$(sed -n 's/^ *oauth_token: //p' "$GH_CONFIG_DIR/hosts.yml" | head -n 1)
 ask() { curl -s --unix-socket "$GH_CONFIG_DIR/s" -H "Authorization: token $token" -H 'Content-Type: application/json' --data "$1" http://forge.test/api/graphql | grep -o '"type":"[A-Z_]*"' | sed 's/.*:"//; s/"$//'; echo .; }
 ask '{"query":"{viewer{login}}"}' > "$REPORT"
 ask '{"query":"{viewer{login}}","variables":{"endCursor":"a"}}' >> "$REPORT"
+ask '{"query":"{viewer{login}}","variables":{"endCursor":"a"}}' >> "$REPORT"
+ask '{"query":"{viewer{login}}","variables":{"endCursor":"b"}}' >> "$REPORT"
 ask '{"query":"{viewer{login}}","variables":{"endCursor":"a"}}' >> "$REPORT""#,
     );
     let paginate = [
@@ -946,7 +949,7 @@ ask '{"query":"{viewer{login}}","variables":{"endCursor":"a"}}' >> "$REPORT""#,
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let report = fixture.report();
     let replies: Vec<&str> = report.split(".\n").collect();
-    assert_eq!(replies.len(), 4, "{report}");
+    assert_eq!(replies.len(), 6, "{report}");
     assert!(
         !replies[1].contains("UNPROCESSABLE"),
         "a new cursor passes: {report}"
@@ -955,8 +958,17 @@ ask '{"query":"{viewer{login}}","variables":{"endCursor":"a"}}' >> "$REPORT""#,
         replies[2], "UNPROCESSABLE\n",
         "the repeat is refused: {report}"
     );
+    assert!(
+        !replies[3].contains("UNPROCESSABLE"),
+        "another new cursor passes: {report}"
+    );
+    // Two cursors taking turns repeat no body back to back (sol-r2#3).
+    assert_eq!(
+        replies[4], "UNPROCESSABLE\n",
+        "an earlier page is refused: {report}"
+    );
 
-    // Without --paginate, the same three requests all reach the gateway's own answer.
+    // Without --paginate, the same requests all reach the gateway's own answer.
     let output = fixture
         .command(
             &gh,
