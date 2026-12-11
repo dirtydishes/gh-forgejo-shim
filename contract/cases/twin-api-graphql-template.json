@@ -1,0 +1,32 @@
+{
+  "id": "twin-api-graphql-template",
+  "kind": "twin",
+  "repo": "dirtydishes/gfj-oracle",
+  "setup": {
+    "branch": "twin/api-graphql-template",
+    "pr": true
+  },
+  "argv": [
+    "api",
+    "graphql",
+    "--hostname",
+    "forge.test",
+    "-f",
+    "query=query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state isDraft}}}",
+    "-f",
+    "owner=dirtydishes",
+    "-f",
+    "name=gfj-oracle",
+    "-F",
+    "number={pr}",
+    "--template",
+    "{{.data.repository.pullRequest.state}} {{.data.repository.pullRequest.isDraft}}"
+  ],
+  "expect": {
+    "exit": 0,
+    "stdout": "OPEN false",
+    "stderr": ""
+  },
+  "state": [],
+  "normalize": []
+}

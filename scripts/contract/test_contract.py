@@ -136,6 +136,12 @@ class ContractTests(unittest.TestCase):
              "state": [{"path": "issues/{issue}/labels", "none": {"name": "{label}"}}]},
             {"argv": ["label", "list", "--search", "{label}", "--json", "name", "--jq", ".[].name"],
              "setup": {"branch": "twin/x", "pr": True, "label": True}, "state": []},
+            # A GraphQL query gh filters and pages itself, through the case's own comments.
+            {"argv": ["api", "graphql", "--hostname", "forge.test", "--paginate", "--slurp", "-f",
+                      "query=query($number:Int!,$endCursor:String){x}", "-F", "number={pr}"],
+             "setup": {"branch": "twin/x", "pr": True, "comments": 5}, "state": []},
+            {"argv": ["api", "graphql", "--hostname", "forge.test", "-f", "query={x}", "-F", "number={pr}",
+                      "--jq", ".data", "--template", "{{.data}}"], "state": []},
         ]:
             with self.subTest(change=change):
                 validate_case(good | change)
@@ -227,6 +233,16 @@ class ContractTests(unittest.TestCase):
              "no mutation"),
             ({"argv": ["api", "graphql", "--hostname", "forge.test", "-f", "query={x}", "-F", "number=1"]}, "no mutation"),
             ({"argv": ["api", "graphql", "--hostname", "github.com", "-f", "query={x}", "-F", "number={pr}"]}, "no mutation"),
+            # Only the flags the launcher passes to gh: `--include` keeps the built-in path.
+            ({"argv": ["api", "graphql", "--hostname", "forge.test", "-f", "query={x}", "-F", "number={pr}", "--include"]},
+             "flag is not allowed"),
+            ({"argv": ["api", "graphql", "--hostname", "forge.test", "-f", "query=mutation{x}", "-F", "number={pr}",
+                       "--paginate"]}, "no mutation"),
+            # Comments go on the case's own pull request, a few at most.
+            ({"setup": {"branch": "twin/x", "comments": 2}}, "setup.comments is 1 to 5"),
+            ({"setup": {"branch": "twin/x", "pr": True, "comments": 6}}, "setup.comments is 1 to 5"),
+            ({"setup": {"branch": "twin/x", "pr": True, "comments": 0}}, "setup.comments is 1 to 5"),
+            ({"setup": {"branch": "twin/x", "pr": True, "comments": True}}, "setup.comments is 1 to 5"),
             ({"setup": {"branch": "twin/x", "agit": True}, "argv": ["pr", "edit", "{branch}", "--title", "t"]}, "agit needs setup.pr"),
             ({"setup": {"branch": "twin/x", "pr": True, "agit": True, "fork": True}}, "no fork"),
             # Label cases touch only their own label: another case's could be on its issue.
@@ -277,6 +293,23 @@ class ContractTests(unittest.TestCase):
                     patch.object(twin, "delete_fork", lambda *a: None):
                 twin.prepare(case | other, "/nonexistent", "t")
             self.assertNotIn(("GET", f"repos/{REPO}/pulls/7"), calls)
+
+    def test_a_comments_case_posts_them_on_its_own_pull_request_in_order(self):
+        calls = []
+
+        def fake_api(base, token, method, path, body=None):
+            calls.append((method, path, body))
+            if "/branches/" in path:
+                return {"commit": {"id": "abc"}}
+            if path.endswith("/pulls") and method == "POST":
+                return {"number": 7}
+            return {}
+
+        case = {"id": "twin-x", "argv": ["api", "graphql"], "setup": {"branch": "twin/x", "pr": True, "comments": 3}}
+        with patch.object(twin, "api", fake_api), patch.object(twin, "api_base", return_value="http://127.0.0.1:1"):
+            twin.prepare(case, "/nonexistent", "t")
+        posted = [body["body"] for method, path, body in calls if path == f"repos/{REPO}/issues/7/comments"]
+        self.assertEqual(posted, ["twin 1", "twin 2", "twin 3"])
 
     def test_a_fork_case_deletes_its_fork_when_setup_fails(self):
         # Forgejo allows one fork per owner: a fork left behind would fail the next fork case.
