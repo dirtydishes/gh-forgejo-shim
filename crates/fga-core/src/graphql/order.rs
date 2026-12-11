@@ -15,7 +15,7 @@
 //! field never reaches a hook: `__typename`, which async-graphql answers at once, so a
 //! `__typename` selected after a field still waiting can come before it.
 use std::collections::HashMap;
-use std::fmt::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_graphql::extensions::{
@@ -32,10 +32,48 @@ impl ExtensionFactory for DocumentOrder {
     }
 }
 
-/// One request's objects, by path: for each, a signal that closes when the last field started
-/// in it has finished.
+/// One request's objects in flight, by [`object`]: the last field started in each, by number,
+/// and a signal that closes when that field has finished. The last field to finish removes its
+/// object, so this holds only objects with a field still running (sol-r4#1 on #416).
 #[derive(Default)]
-struct Siblings(Mutex<HashMap<String, oneshot::Receiver<()>>>);
+struct Siblings {
+    objects: Mutex<Objects>,
+    started: AtomicU64,
+}
+
+/// Each object in flight: the number of the last field started in it, and its signal.
+type Objects = HashMap<Vec<Segment>, (u64, oneshot::Receiver<()>)>;
+
+/// One step of a path: a response key, by where its text sits in the parsed document, which
+/// outlives the request and is the same for every field of one object, or a list index.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Segment {
+    Key(usize, usize),
+    Index(usize),
+}
+
+/// The object `field` belongs to: its parent's path, at most the document's depth in steps of
+/// two words each, however long the aliases in it.
+fn object(field: &QueryPathNode<'_>) -> Vec<Segment> {
+    let mut path = Vec::new();
+    let mut node = field.parent;
+    while let Some(parent) = node {
+        path.push(match parent.segment {
+            QueryPathSegment::Name(name) => Segment::Key(name.as_ptr() as usize, name.len()),
+            QueryPathSegment::Index(index) => Segment::Index(index),
+        });
+        node = parent.parent;
+    }
+    path
+}
+
+impl Siblings {
+    fn objects(&self) -> std::sync::MutexGuard<'_, Objects> {
+        self.objects
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
 
 #[async_graphql::async_trait::async_trait]
 impl Extension for Siblings {
@@ -45,44 +83,30 @@ impl Extension for Siblings {
         info: ResolveInfo<'_>,
         next: NextResolve<'_>,
     ) -> ServerResult<Option<Value>> {
+        let object = object(info.path_node);
+        let number = self.started.fetch_add(1, Ordering::Relaxed);
         // Dropped when this field is done, or abandoned, either of which frees the next.
         let (done, finished) = oneshot::channel::<()>();
         let before = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(object(info.path_node), finished);
+            .objects()
+            .insert(object.clone(), (number, finished))
+            .map(|(_, before)| before);
         let result = next.run(ctx, info).await;
         if let Some(before) = before {
             // Closed, never sent: an error only says the sibling before has finished.
             let _ = before.await;
         }
+        let mut objects = self.objects();
+        if objects
+            .get(&object)
+            .is_some_and(|(last, _)| *last == number)
+        {
+            objects.remove(&object);
+        }
+        drop(objects);
         drop(done);
         result
     }
-}
-
-/// The path of the object `field` belongs to, as a key: its parent's segments.
-fn object(field: &QueryPathNode<'_>) -> String {
-    let mut segments = Vec::new();
-    let mut node = field.parent;
-    while let Some(parent) = node {
-        segments.push(&parent.segment);
-        node = parent.parent;
-    }
-    let mut key = String::new();
-    for segment in segments.iter().rev() {
-        match segment {
-            // A name has no `[` or `.`, so no two paths share a key.
-            QueryPathSegment::Name(name) => {
-                let _ = write!(key, ".{name}");
-            }
-            QueryPathSegment::Index(index) => {
-                let _ = write!(key, "[{index}]");
-            }
-        }
-    }
-    key
 }
 
 #[cfg(test)]
@@ -181,8 +205,8 @@ mod tests {
                 "{ fast @skip(if: true) slow fast }",
                 r#"{"slow":1,"fast":2}"#,
             ),
-            // async-graphql 7.2 reads an omitted variable's default as false here and drops
-            // `slow`; whatever it keeps keeps its place.
+            // async-graphql 7.2 reads an omitted variable's default as false here and drops the
+            // first `fast`; whatever it keeps keeps its place.
             (
                 "query($s: Boolean! = true) { fast @include(if: $s) slow fast }",
                 r#"{"slow":1,"fast":2}"#,
@@ -201,21 +225,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn paths_name_their_object() {
-        let root = QueryPathNode {
-            parent: None,
-            segment: QueryPathSegment::Name("items"),
-        };
-        let item = QueryPathNode {
-            parent: Some(&root),
-            segment: QueryPathSegment::Index(0),
-        };
-        let field = QueryPathNode {
-            parent: Some(&item),
-            segment: QueryPathSegment::Name("slow"),
-        };
-        assert_eq!(object(&field), ".items[0]");
-        assert_eq!(object(&root), "");
+    /// One request's state goes once its fields have: nothing grows with the paths in it.
+    #[tokio::test]
+    async fn finished_objects_are_let_go() {
+        struct Shared(Arc<Siblings>);
+        impl ExtensionFactory for Shared {
+            fn create(&self) -> Arc<dyn Extension> {
+                self.0.clone()
+            }
+        }
+        let siblings = Arc::new(Siblings::default());
+        let schema = Schema::build(Query, EmptyMutation, EmptySubscription)
+            .extension(Shared(siblings.clone()))
+            .finish();
+        let alias = "a".repeat(128);
+        let document = format!("{{ {alias}: items {{ ... on Pr {{ slow fast }} }} slow fast }}");
+        let response = schema.execute(document.as_str()).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert!(siblings.objects().is_empty());
     }
 }
