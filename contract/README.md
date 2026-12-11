@@ -65,14 +65,13 @@ use `{branch}`, `{pr}` and, as `--match-head-commit`'s value, `{head}`. `expect`
 code and full-match regular expressions for stdout and stderr; a stdout pattern can name the pull
 request gh made with `(?P<pr>[0-9]+)`. Each `state` entry then reads the case's own pull request,
 its comments or its timeline back from Forgejo and compares `fields` (dotted keys), looks for
-`any` matching item, or requires `none`. `shim_config` may add `wip_prefixes`, for the twin's
-draft prefix. The validator
-allows only the launched write commands and their listed flags. Every command but `pr create` takes
-exactly one selector, `{pr}` or `{branch}`, and `pr create` exactly one `--head {branch}` (any
-`--base` must be `main`); without a selector or `--head`, gh would pick the checkout's branch,
-`s/pass`, and so scenario PR 1. A twin case's id starts with `twin-`, and the runner runs twin
-cases after every other case, so their new pull requests never reach a read. The runner writes only
-to a twin on `127.0.0.1`, without any proxy.
+`any` matching item, or requires `none`. `shim_config` may add `wip_prefixes`, for the twin's draft
+prefix. The validator allows only the launched write commands and their listed flags. Every command
+but `pr create` takes exactly one selector, `{pr}` or `{branch}`, and `pr create` exactly one
+`--head {branch}` (any `--base` must be `main`); without a selector or `--head`, gh would pick the
+checkout's branch, `s/pass`, and so scenario PR 1. A twin case's id starts with `twin-`, and the
+runner runs twin cases after every other case, so their new pull requests never reach a read. The
+runner writes only to a twin on `127.0.0.1`, without any proxy.
 
 The limit: a twin case doesn't compare output with GitHub's for the same write. That would need
 writes to GitHub, which these tests never make. Nor do the merge cases check which method Forgejo
