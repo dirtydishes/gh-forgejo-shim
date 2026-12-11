@@ -598,6 +598,26 @@ impl ForgejoClient {
             .map_err(|error| ForgejoError::new(format!("invalid Forgejo response: {error}")))
     }
 
+    /// Whether a branch or tag name starts with `sha`. Forgejo's compare and
+    /// `commits/{ref}/statuses` routes take a branch or tag of that name before the commit, so
+    /// their answer for `sha` holds only when this is false.
+    pub fn ref_named_like_sha(&self, repo: &RepoRef, sha: &str) -> ForgejoResult<bool> {
+        let sha = path_segment(sha)?;
+        for kind in ["heads", "tags"] {
+            // The route matches names by prefix and answers 404 only when none starts with `sha`.
+            match self.request_json(
+                Method::GET,
+                format!("{}/git/refs/{kind}/{sha}", self.repo_api_base_url(repo)?),
+                None,
+            ) {
+                Ok(_) => return Ok(true),
+                Err(error) if error.status() == Some(404) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether `base` has commits that `head` lacks. Forgejo's compare reports no `behind_by`,
     /// so this compares the other way round and counts the commits, as the gateway does.
     /// A compare the forge can't make is an error, never "not behind".
@@ -1645,6 +1665,50 @@ mod tests {
                 )
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ref_named_like_sha_looks_for_branches_then_tags() -> TestResult {
+        let sha = "abc123abc123abc123abc123abc123abc123abc1";
+        let (host, handle) = start_fake_server(vec![
+            FakeResponse::status(404, "Not Found", "{}"),
+            FakeResponse::json(
+                r#"{"ref":"refs/tags/abc123abc123abc123abc123abc123abc123abc1","object":{"sha":"x"}}"#,
+            ),
+            FakeResponse::status(404, "Not Found", "{}"),
+            FakeResponse::status(404, "Not Found", "{}"),
+        ])?;
+        let client = ForgejoClient::new(None).with_scheme("http");
+        let repo = RepoRef::new(host, "owner", "repo");
+        assert!(client.ref_named_like_sha(&repo, sha)?);
+        assert!(!client.ref_named_like_sha(&repo, sha)?);
+        let requests = finish_fake_server(handle)?;
+        let lines: Vec<_> = requests.iter().map(|r| r.request_line.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                format!("GET /api/v1/repos/owner/repo/git/refs/heads/{sha} HTTP/1.1"),
+                format!("GET /api/v1/repos/owner/repo/git/refs/tags/{sha} HTTP/1.1"),
+                format!("GET /api/v1/repos/owner/repo/git/refs/heads/{sha} HTTP/1.1"),
+                format!("GET /api/v1/repos/owner/repo/git/refs/tags/{sha} HTTP/1.1"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ref_named_like_sha_reports_a_refused_lookup_as_an_error() -> TestResult {
+        let (host, handle) = start_fake_server(vec![FakeResponse::status(
+            500,
+            "Internal Server Error",
+            "{}",
+        )])?;
+        let client = ForgejoClient::new(None).with_scheme("http");
+        let repo = RepoRef::new(host, "owner", "repo");
+        let result = client.ref_named_like_sha(&repo, "abc123abc123abc123abc123abc123abc123abc1");
+        finish_fake_server(handle)?;
+        assert_eq!(result.expect_err("refused").status(), Some(500));
         Ok(())
     }
 
