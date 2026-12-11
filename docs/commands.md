@@ -181,9 +181,9 @@ gh api graphql --hostname forge.example --paginate \
   }' --jq '.data.repository.pullRequest.reviewThreads.nodes[].path'
 ```
 
-A mutation, a query read from a file (`-F query=@file`), any other `gh api` flag and any other
-endpoint fail with `"gh api" is not supported for Forgejo host <host> yet`
-([#189](https://github.com/dirtydishes/gh-forgejo-shim/issues/189)).
+Other endpoints, and `gh api graphql` with a mutation, a field read from a file or stdin
+(`-F query=@file`, `-F n=@-`) or any other flag, fail with `"gh api" is not supported for Forgejo
+host <host> yet` ([#189](https://github.com/dirtydishes/gh-forgejo-shim/issues/189)).
 
 ## JSON output
 
