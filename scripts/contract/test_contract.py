@@ -243,6 +243,7 @@ class ContractTests(unittest.TestCase):
             ({"setup": {"branch": "twin/x", "pr": True, "comments": 6}}, "setup.comments is 1 to 5"),
             ({"setup": {"branch": "twin/x", "pr": True, "comments": 0}}, "setup.comments is 1 to 5"),
             ({"setup": {"branch": "twin/x", "pr": True, "comments": True}}, "setup.comments is 1 to 5"),
+            ({"setup": {"branch": "twin/x", "pr": True, "comments": None}}, "setup.comments is 1 to 5"),
             ({"setup": {"branch": "twin/x", "agit": True}, "argv": ["pr", "edit", "{branch}", "--title", "t"]}, "agit needs setup.pr"),
             ({"setup": {"branch": "twin/x", "pr": True, "agit": True, "fork": True}}, "no fork"),
             # Label cases touch only their own label: another case's could be on its issue.
