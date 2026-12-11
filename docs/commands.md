@@ -162,9 +162,10 @@ Pass `--hostname <your forge host>` to every `gh api` call. The wrapper serves t
 - `gh api rate_limit`, with `--jq` and `--include`.
 - `gh api graphql` with one query as `-f query=…` and its variables as `-f` or `-F`. gh formats
   the reply with `--jq` or `--template`. With `--paginate`, gh sends the query again for each
-  page, as on GitHub: the query takes an `$endCursor: String` variable and selects
-  `pageInfo { hasNextPage endCursor }` from the connection it pages. `--slurp` wraps the pages in
-  one array.
+  page, as on GitHub: the query takes an `$endCursor: String` variable, passes it as the paged
+  connection's `after`, and selects `pageInfo { hasNextPage endCursor }` from that connection
+  before any other. A query that asks for the same page twice stops with an error, where gh on
+  GitHub would keep asking. `--slurp` wraps the pages in one array.
 
 ```sh
 gh api graphql --hostname forge.example --paginate \
