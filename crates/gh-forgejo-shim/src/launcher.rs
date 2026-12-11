@@ -557,6 +557,16 @@ mod tests {
             &["api", "graphql", "-f", "query=mutation{x}"][..],
             &["api", "graphql", "-f", "query=subscription{x}"][..],
             &["api", "graphql", "-F", "query=@doc.graphql"][..],
+            &["api", "graphql", "-F", "query=@doc.graphql", "--paginate"][..],
+            &[
+                "api",
+                "graphql",
+                "-f",
+                "query={a}",
+                "--paginate",
+                "-X",
+                "GET",
+            ][..],
             // A variable read from a file or stdin, with or without an output flag (sol-r1#3).
             &["api", "graphql", "-f", "query={a}", "-F", "n=@n.txt"][..],
             &[
