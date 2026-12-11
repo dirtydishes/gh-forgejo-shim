@@ -2,11 +2,12 @@
 //! served host, behind a unix listener that only the launcher's own uid can use.
 
 use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body, Bytes};
+use axum::body::{to_bytes, Body};
 use axum::extract::Request;
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -74,17 +75,25 @@ pub fn router(hosts: Vec<GatewayHost>) -> Result<(Router, Vec<Forgejo>), String>
 /// limit, so the gateway still answers an oversized body with its own refusal.
 const MAX_PAGE_BODY: usize = 1024 * 1024;
 
+/// The most pages one `--paginate` call may ask for: 10 million items at gh's usual 100 a page,
+/// in about 2 MB of hashes.
+const MAX_PAGES: usize = 100_000;
+
 /// For `gh api graphql --paginate`: refuses a GraphQL request whose body repeats any earlier one
 /// in the call. gh sends each reply's `pageInfo.endCursor` back as `$endCursor`, and paging that
 /// moves on never sends one cursor twice. A body seen before means the query's first `pageInfo`
 /// doesn't follow the connection `$endCursor` pages, so gh would go round the same pages, one or
 /// several, until stopped; on GitHub only the rate limit ends it, and a forge may have none
-/// (parallax sol-r1#2, sol-r2#3 on #416). Each page has a new body, so the set grows with the
-/// pages, as gh's own output does.
+/// (parallax sol-r1#2, sol-r2#3 on #416). It keeps a keyed 64-bit hash of each body, not the
+/// body, and stops the call at [`MAX_PAGES`], so what it holds stays small however long the call
+/// runs (sol-r3#4). Two bodies sharing a hash is a chance of about one in 2^64 per pair.
 pub fn refuse_repeated_pages(router: Router) -> Router {
-    let seen: Arc<Mutex<HashSet<Bytes>>> = Arc::default();
+    let seen: Arc<Mutex<HashSet<u64>>> = Arc::default();
+    // Keyed afresh for each call, so no body can be built to match another's hash.
+    let keys = RandomState::new();
     router.layer(middleware::from_fn(move |request: Request, next: Next| {
         let seen = seen.clone();
+        let keys = keys.clone();
         async move {
             if request.method() != Method::POST || request.uri().path() != "/api/graphql" {
                 return next.run(request).await;
@@ -93,24 +102,37 @@ pub fn refuse_repeated_pages(router: Router) -> Router {
             let Ok(body) = to_bytes(body, MAX_PAGE_BODY).await else {
                 return StatusCode::PAYLOAD_TOO_LARGE.into_response();
             };
-            let repeated = !seen
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(body.clone());
-            if repeated {
+            let refusal = page_refusal(
+                &mut seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                keys.hash_one(&body),
+                MAX_PAGES,
+            );
+            if let Some(message) = refusal {
                 return Json(serde_json::json!({
                     "data": null,
-                    "errors": [{
-                        "type": "UNPROCESSABLE",
-                        "path": [],
-                        "message": "--paginate asked for the same page twice: the query's first pageInfo must belong to the connection that takes after: $endCursor",
-                    }],
+                    "errors": [{"type": "UNPROCESSABLE", "path": [], "message": message}],
                 }))
                 .into_response();
             }
             next.run(Request::from_parts(parts, Body::from(body))).await
         }
     }))
+}
+
+/// Why the page with hash `page` is refused, given the pages `seen` so far, or `None`, after
+/// which it counts as seen.
+fn page_refusal(seen: &mut HashSet<u64>, page: u64, max: usize) -> Option<String> {
+    if seen.len() >= max {
+        Some(format!("--paginate stopped after {max} pages"))
+    } else if !seen.insert(page) {
+        Some(
+            "--paginate asked for the same page twice: the query's first pageInfo must belong \
+             to the connection that takes after: $endCursor"
+                .to_owned(),
+        )
+    } else {
+        None
+    }
 }
 
 /// A unix listener that drops any connection whose peer runs as another uid (§4). The 0700 run
@@ -167,6 +189,19 @@ mod tests {
             answer_portless,
             wip_prefixes: WipPrefixes::default(),
         }
+    }
+
+    #[test]
+    fn pages_stop_at_a_repeat_or_the_cap() {
+        let mut seen = HashSet::new();
+        assert_eq!(page_refusal(&mut seen, 1, 3), None);
+        assert!(page_refusal(&mut seen, 1, 3).is_some_and(|why| why.contains("twice")));
+        assert_eq!(page_refusal(&mut seen, 2, 3), None);
+        assert_eq!(page_refusal(&mut seen, 3, 3), None);
+        assert_eq!(
+            page_refusal(&mut seen, 4, 3).as_deref(),
+            Some("--paginate stopped after 3 pages")
+        );
     }
 
     #[test]
