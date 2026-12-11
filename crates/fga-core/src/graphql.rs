@@ -11,6 +11,7 @@ mod issues;
 mod merge;
 mod mutation_inputs;
 mod mutations;
+mod order;
 mod pulls;
 mod query;
 mod search;
@@ -54,6 +55,8 @@ pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn schema() -> GithubSchema {
     builder()
+        // First of the field hooks, so it holds every field's result in place.
+        .extension(order::DocumentOrder)
         .extension(budget::OutputBudget(MAX_OUTPUT_BYTES))
         .extension(failures::NameFailures)
         .finish()
