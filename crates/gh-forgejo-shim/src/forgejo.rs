@@ -1,7 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use fga_core::forgejo::{CommitStatus, Protection};
+use fga_core::forgejo::{BranchSummary, CommitStatus, Protection, Review};
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION, USER_AGENT};
 use reqwest::redirect::Policy;
@@ -22,17 +22,32 @@ pub type ForgejoResult<T> = std::result::Result<T, ForgejoError>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgejoError {
     message: String,
+    status: Option<u16>,
 }
 
 impl ForgejoError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            status: None,
+        }
+    }
+
+    /// The API's refusal with HTTP `status`.
+    pub fn http(status: u16, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            status: Some(status),
         }
     }
 
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// The HTTP status the API refused the request with, if it answered at all.
+    pub fn status(&self) -> Option<u16> {
+        self.status
     }
 }
 
@@ -510,6 +525,20 @@ impl ForgejoClient {
         ))
     }
 
+    /// Every status on one commit, named by its full ID. Unlike `commits/{ref}/statuses`, this
+    /// route never resolves a branch or tag whose name looks like the SHA.
+    pub fn list_statuses_by_sha(
+        &self,
+        repo: &RepoRef,
+        sha: &str,
+    ) -> ForgejoResult<Vec<CommitStatus>> {
+        self.get_pages(format!(
+            "{}/statuses/{}",
+            self.repo_api_base_url(repo)?,
+            path_segment(sha)?
+        ))
+    }
+
     pub fn get_branch_protection(
         &self,
         repo: &RepoRef,
@@ -528,6 +557,99 @@ impl ForgejoClient {
         Ok(rules.into_iter().find(|rule| {
             glob::Pattern::new(&rule.rule_name).is_ok_and(|pattern| pattern.matches(branch))
         }))
+    }
+
+    /// Every protection rule on the repository, which only a repository admin may read. Forgejo
+    /// takes no page or limit parameters here and returns every rule at once.
+    pub fn list_branch_protections(&self, repo: &RepoRef) -> ForgejoResult<Vec<Protection>> {
+        let value = self.request_json(
+            Method::GET,
+            format!("{}/branch_protections", self.repo_api_base_url(repo)?),
+            None,
+        )?;
+        serde_json::from_value(value)
+            .map_err(|error| ForgejoError::new(format!("invalid Forgejo response: {error}")))
+    }
+
+    /// The branch as anyone who can read code sees it, with its summary of the effective
+    /// protection rule, or `None` if the branch doesn't exist. The route takes the branch's
+    /// slashes literally.
+    pub fn get_branch_summary(
+        &self,
+        repo: &RepoRef,
+        branch: &str,
+    ) -> ForgejoResult<Option<BranchSummary>> {
+        let path = branch
+            .split('/')
+            .map(path_segment)
+            .collect::<ForgejoResult<Vec<_>>>()?
+            .join("/");
+        let value = match self.request_json(
+            Method::GET,
+            format!("{}/branches/{path}", self.repo_api_base_url(repo)?),
+            None,
+        ) {
+            Ok(value) => value,
+            Err(error) if error.status() == Some(404) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ForgejoError::new(format!("invalid Forgejo response: {error}")))
+    }
+
+    /// Whether a branch or tag name starts with `sha`. Forgejo's compare and
+    /// `commits/{ref}/statuses` routes take a branch or tag of that name before the commit, so
+    /// their answer for `sha` holds only when this is false.
+    pub fn ref_named_like_sha(&self, repo: &RepoRef, sha: &str) -> ForgejoResult<bool> {
+        let sha = path_segment(sha)?;
+        for kind in ["heads", "tags"] {
+            // The route matches names by prefix and answers 404 only when none starts with `sha`.
+            match self.request_json(
+                Method::GET,
+                format!("{}/git/refs/{kind}/{sha}", self.repo_api_base_url(repo)?),
+                None,
+            ) {
+                Ok(_) => return Ok(true),
+                Err(error) if error.status() == Some(404) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `base` has commits that `head` lacks. Forgejo's compare reports no `behind_by`,
+    /// so this compares the other way round and counts the commits, as the gateway does.
+    /// A compare the forge can't make is an error, never "not behind".
+    pub fn head_behind_base(&self, repo: &RepoRef, base: &str, head: &str) -> ForgejoResult<bool> {
+        let reverse = self.request_json(
+            Method::GET,
+            format!(
+                "{}/compare/{}...{}",
+                self.repo_api_base_url(repo)?,
+                path_segment(head)?,
+                path_segment(base)?
+            ),
+            None,
+        )?;
+        reverse["total_commits"]
+            .as_u64()
+            .map(|commits| commits > 0)
+            .ok_or_else(|| {
+                ForgejoError::new("invalid Forgejo response: compare has no total_commits")
+            })
+    }
+
+    /// Every review on a PR. Forgejo pages reviews before it hides other users' pending ones,
+    /// so a short page proves nothing; without `page` it returns them all.
+    pub fn list_pull_reviews(&self, repo: &RepoRef, number: u64) -> ForgejoResult<Vec<Review>> {
+        let value = self.request_json(
+            Method::GET,
+            format!("{}/pulls/{number}/reviews", self.repo_api_base_url(repo)?),
+            None,
+        )?;
+        serde_json::from_value(value)
+            .map_err(|error| ForgejoError::new(format!("invalid Forgejo response: {error}")))
     }
 
     fn get_pages<T: DeserializeOwned>(&self, url: String) -> ForgejoResult<Vec<T>> {
@@ -830,10 +952,10 @@ impl ForgejoClient {
 
         if !status.is_success() {
             let message = String::from_utf8_lossy(&response_data);
-            return Err(ForgejoError::new(format!(
-                "Forgejo API returned HTTP {}: {message}",
-                status.as_u16()
-            )));
+            return Err(ForgejoError::http(
+                status.as_u16(),
+                format!("Forgejo API returned HTTP {}: {message}", status.as_u16()),
+            ));
         }
 
         Ok((status, response_data))
@@ -1517,6 +1639,91 @@ mod tests {
         for (index, request) in requests.iter().enumerate() {
             assert_eq!(request.request_line, format!("GET /api/v1/repos/owner/repo/commits/abc%20123/statuses?page={}&limit=50 HTTP/1.1", index + 1));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn statuses_by_sha_page_through_the_route_that_takes_the_sha_as_given() -> TestResult {
+        let (host, handle) = start_fake_server(vec![
+            FakeResponse::json(
+                r#"[{"id":1,"context":"ci","status":"failure","target_url":"","description":null,"created_at":"2026-06-01T00:00:00Z","updated_at":"2026-06-01T00:00:00Z"}]"#,
+            ),
+            FakeResponse::json("[]"),
+        ])?;
+        let client = ForgejoClient::new(None).with_scheme("http");
+        let repo = RepoRef::new(host, "owner", "repo");
+        let sha = "abc123abc123abc123abc123abc123abc123abc1";
+        let statuses = client.list_statuses_by_sha(&repo, sha)?;
+        let requests = finish_fake_server(handle)?;
+        assert_eq!(statuses.iter().map(|s| s.id).collect::<Vec<_>>(), [1]);
+        for (index, request) in requests.iter().enumerate() {
+            assert_eq!(
+                request.request_line,
+                format!(
+                    "GET /api/v1/repos/owner/repo/statuses/{sha}?page={}&limit=50 HTTP/1.1",
+                    index + 1
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ref_named_like_sha_looks_for_branches_then_tags() -> TestResult {
+        let sha = "abc123abc123abc123abc123abc123abc123abc1";
+        let (host, handle) = start_fake_server(vec![
+            FakeResponse::status(404, "Not Found", "{}"),
+            FakeResponse::json(
+                r#"{"ref":"refs/tags/abc123abc123abc123abc123abc123abc123abc1","object":{"sha":"x"}}"#,
+            ),
+            FakeResponse::status(404, "Not Found", "{}"),
+            FakeResponse::status(404, "Not Found", "{}"),
+        ])?;
+        let client = ForgejoClient::new(None).with_scheme("http");
+        let repo = RepoRef::new(host, "owner", "repo");
+        assert!(client.ref_named_like_sha(&repo, sha)?);
+        assert!(!client.ref_named_like_sha(&repo, sha)?);
+        let requests = finish_fake_server(handle)?;
+        let lines: Vec<_> = requests.iter().map(|r| r.request_line.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                format!("GET /api/v1/repos/owner/repo/git/refs/heads/{sha} HTTP/1.1"),
+                format!("GET /api/v1/repos/owner/repo/git/refs/tags/{sha} HTTP/1.1"),
+                format!("GET /api/v1/repos/owner/repo/git/refs/heads/{sha} HTTP/1.1"),
+                format!("GET /api/v1/repos/owner/repo/git/refs/tags/{sha} HTTP/1.1"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ref_named_like_sha_reports_a_refused_lookup_as_an_error() -> TestResult {
+        let (host, handle) = start_fake_server(vec![FakeResponse::status(
+            500,
+            "Internal Server Error",
+            "{}",
+        )])?;
+        let client = ForgejoClient::new(None).with_scheme("http");
+        let repo = RepoRef::new(host, "owner", "repo");
+        let result = client.ref_named_like_sha(&repo, "abc123abc123abc123abc123abc123abc123abc1");
+        finish_fake_server(handle)?;
+        assert_eq!(result.expect_err("refused").status(), Some(500));
+        Ok(())
+    }
+
+    #[test]
+    fn head_behind_base_reports_a_compare_the_forge_cannot_make_as_an_error() -> TestResult {
+        let (host, handle) = start_fake_server(vec![FakeResponse::status(404, "Not Found", "{}")])?;
+        let client = ForgejoClient::new(None).with_scheme("http");
+        let repo = RepoRef::new(host, "owner", "repo");
+        let result = client.head_behind_base(&repo, "def456", "abc123");
+        let requests = finish_fake_server(handle)?;
+        assert_eq!(result.expect_err("no compare").status(), Some(404));
+        assert_eq!(
+            requests[0].request_line,
+            "GET /api/v1/repos/owner/repo/compare/abc123...def456 HTTP/1.1"
+        );
         Ok(())
     }
 
