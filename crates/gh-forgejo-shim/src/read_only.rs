@@ -71,6 +71,7 @@ trait ForgejoApi {
         repo: &ForgejoRepoRef,
         branch: &str,
     ) -> ForgejoResult<Option<BranchSummary>>;
+    fn ref_named_like_sha(&self, repo: &ForgejoRepoRef, sha: &str) -> ForgejoResult<bool>;
     fn head_behind_base(
         &self,
         repo: &ForgejoRepoRef,
@@ -188,6 +189,10 @@ impl ForgejoApi for ForgejoClient {
         branch: &str,
     ) -> ForgejoResult<Option<BranchSummary>> {
         ForgejoClient::get_branch_summary(self, repo, branch)
+    }
+
+    fn ref_named_like_sha(&self, repo: &ForgejoRepoRef, sha: &str) -> ForgejoResult<bool> {
+        ForgejoClient::ref_named_like_sha(self, repo, sha)
     }
 
     fn head_behind_base(
@@ -2609,6 +2614,12 @@ impl<'a> PullEnricher<'a> {
         let protection = self.protection(&source.base.ref_name)?;
         let behind = match &protection {
             Some(p) if p.block_on_outdated_branch => {
+                // The compare takes a branch or tag named like either commit before the commit.
+                for sha in [&source.head.sha, &source.base.sha] {
+                    if self.client.ref_named_like_sha(self.repo, sha)? {
+                        return Ok(MergeStateStatus::Unknown);
+                    }
+                }
                 self.client
                     .head_behind_base(self.repo, &source.base.sha, &source.head.sha)?
             }
@@ -3064,6 +3075,8 @@ mod tests {
         behind: bool,
         /// Whether the forge can't make the compare.
         compare_fails: bool,
+        /// SHAs that a branch or tag name starts with.
+        shadowed_shas: Vec<&'static str>,
         /// Whether reading the head's statuses fails, as when the API can't be reached.
         statuses_fail: bool,
         reviews: Vec<Value>,
@@ -3106,6 +3119,7 @@ mod tests {
                 branch_summary: None,
                 behind: false,
                 compare_fails: false,
+                shadowed_shas: Vec::new(),
                 statuses_fail: false,
                 reviews: Vec::new(),
                 merge_reads: RefCell::new(Vec::new()),
@@ -3293,6 +3307,11 @@ mod tests {
                 .branch_summary
                 .clone()
                 .map(|summary| serde_json::from_value(summary).expect("valid branch summary")))
+        }
+
+        fn ref_named_like_sha(&self, _repo: &ForgejoRepoRef, sha: &str) -> ForgejoResult<bool> {
+            self.merge_reads.borrow_mut().push("refs");
+            Ok(self.shadowed_shas.contains(&sha))
         }
 
         fn head_behind_base(
@@ -4379,7 +4398,14 @@ mod tests {
         assert_eq!(merge_state_of(&client), "BEHIND");
         assert_eq!(
             *client.merge_reads.borrow(),
-            ["statuses", "repo", "branch_protections", "compare"]
+            [
+                "statuses",
+                "repo",
+                "branch_protections",
+                "refs",
+                "refs",
+                "compare"
+            ]
         );
     }
 
@@ -4520,6 +4546,27 @@ mod tests {
 
         assert_eq!(merge_state_of(&client), "UNKNOWN");
         assert!(client.merge_reads.borrow().is_empty());
+    }
+
+    #[test]
+    fn pr_view_reports_unknown_when_a_branch_or_tag_is_named_like_a_compared_commit() {
+        // Forgejo's compare takes a branch or tag of that name before the commit, so the answer
+        // could describe other commits.
+        for shadowed in [HEAD_SHA, BASE_SHA] {
+            let client = as_admin(FakeApi {
+                pulls: vec![forgejo_pull(true)],
+                check_statuses: vec![check_status("success")],
+                protection: main_rule(Protection {
+                    block_on_outdated_branch: true,
+                    ..Protection::default()
+                }),
+                shadowed_shas: vec![shadowed],
+                ..FakeApi::default()
+            });
+
+            assert_eq!(merge_state_of(&client), "UNKNOWN", "{shadowed}");
+            assert!(!client.merge_reads.borrow().contains(&"compare"));
+        }
     }
 
     #[test]
