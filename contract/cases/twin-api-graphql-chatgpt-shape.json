@@ -22,7 +22,7 @@
   ],
   "expect": {
     "exit": 0,
-    "stdout": "\\{\"data\":\\{\"repository\":\\{\"pullRequest\":\\{\"headRefName\":\"twin/api\\-graphql\",\"isDraft\":false,\"number\":{pr},\"state\":\"OPEN\"\\}\\}\\}\\}",
+    "stdout": "\\{\"data\":\\{\"repository\":\\{\"pullRequest\":\\{\"number\":{pr},\"state\":\"OPEN\",\"isDraft\":false,\"headRefName\":\"twin/api\\-graphql\"\\}\\}\\}\\}",
     "stderr": ""
   },
   "state": [],
