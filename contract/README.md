@@ -63,9 +63,10 @@ which an `api graphql --paginate` case pages through, `status` posts a check (`c
 on the head commit, and `protect` requires the named checks on the case's own base. `argv` may
 use `{branch}`, `{pr}` and, as `--match-head-commit`'s value, `{head}`. `expect` holds the exit
 code and full-match regular expressions for stdout and stderr; a stdout pattern can name the pull
-request gh made with `(?P<pr>[0-9]+)`. Each `state` entry then reads the case's own pull request, its comments or its
-timeline back from Forgejo and compares `fields` (dotted keys), looks for `any` matching item, or
-requires `none`. `shim_config` may add `wip_prefixes`, for the twin's draft prefix. The validator
+request gh made with `(?P<pr>[0-9]+)`. Each `state` entry then reads the case's own pull request,
+its comments or its timeline back from Forgejo and compares `fields` (dotted keys), looks for
+`any` matching item, or requires `none`. `shim_config` may add `wip_prefixes`, for the twin's
+draft prefix. The validator
 allows only the launched write commands and their listed flags. Every command but `pr create` takes
 exactly one selector, `{pr}` or `{branch}`, and `pr create` exactly one `--head {branch}` (any
 `--base` must be `main`); without a selector or `--head`, gh would pick the checkout's branch,
