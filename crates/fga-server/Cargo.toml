@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 async-graphql.workspace = true
+async-graphql-value.workspace = true
 axum.workspace = true
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 base64.workspace = true

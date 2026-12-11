@@ -505,9 +505,20 @@ async fn graphql_request(
         request = request.data(media);
     }
     // The document again, for `order::document_order`; execution consumes the request.
-    let (query, operation) = (request.query.clone(), request.operation_name.clone());
+    let (query, operation, variables) = (
+        request.query.clone(),
+        request.operation_name.clone(),
+        request.variables.clone(),
+    );
     let mut response = state.schema.execute(request).await;
-    order::document_order(&query, operation.as_deref(), &mut response.data);
+    let types = order::types(|| state.schema.sdl());
+    order::document_order(
+        types,
+        &query,
+        operation.as_deref(),
+        &variables,
+        &mut response.data,
+    );
     // Only the errors are rewritten: `data`, which the output budget bounds, is written out as it
     // is rather than copied into a second tree first.
     let total = response.errors.len();
