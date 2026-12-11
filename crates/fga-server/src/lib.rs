@@ -3,6 +3,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 pub mod config;
 mod git;
+mod order;
 mod pull_parts;
 mod rest;
 mod runs;
@@ -503,7 +504,10 @@ async fn graphql_request(
     if let Some(media) = host.media.clone() {
         request = request.data(media);
     }
-    let response = state.schema.execute(request).await;
+    // The document again, for `order::document_order`; execution consumes the request.
+    let (query, operation) = (request.query.clone(), request.operation_name.clone());
+    let mut response = state.schema.execute(request).await;
+    order::document_order(&query, operation.as_deref(), &mut response.data);
     // Only the errors are rewritten: `data`, which the output budget bounds, is written out as it
     // is rather than copied into a second tree first.
     let total = response.errors.len();
@@ -550,9 +554,8 @@ async fn graphql_request(
 
 /// async-graphql's response as GitHub writes it: each error's `type` at its top and a `path`
 /// always, with no `extensions`. `data` keeps each object's keys in the order the document
-/// selects them, as GitHub and the GraphQL specification do: gh's `--paginate` takes its next
-/// cursor from the first `pageInfo` in the body, so sorted keys, which put a connection's `nodes`
-/// ahead of its `pageInfo`, sent it after a cursor from inside the nodes.
+/// selects them ([`order`]), as GitHub and the GraphQL specification do: gh's `--paginate` takes
+/// its next cursor from the first `pageInfo` in the body.
 #[derive(serde::Serialize)]
 struct GithubResponse {
     data: async_graphql::Value,
