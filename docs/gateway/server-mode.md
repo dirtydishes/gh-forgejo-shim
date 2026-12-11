@@ -125,10 +125,12 @@ The snippet uses `$http_host`, because `$host` drops a non-default port. It answ
 whose first line names a host (`GET https://forge.example.com:8443/api/v3/user`), because nginx would
 forward it without that host. Clients send such lines only to forward proxies.
 
-The snippet also keeps `/api/v3/_fga/media/` out of the access log. Each URL there serves one pull
-request image, from a private repository too, to anyone who holds it for ten minutes, so a proxy
-that logs request paths would write those links where log readers can use them. Keep them out of
-any other proxy's logs the same way.
+The snippet also keeps `/api/v3/_fga/media/` out of the access and error logs. Each URL there
+serves one pull request image, from a private repository too, to anyone who holds it for ten
+minutes, so a proxy that logs request paths would write those links where log readers can use them.
+Keep them out of any other proxy's logs the same way. Send a log you don't want to `/dev/null`, not
+`/dev/stderr`: where nginx's own output is a socket, as in Nginx Proxy Manager, nginx can't open
+`/dev/stderr`, its config test fails, and Nginx Proxy Manager takes the proxy host offline.
 
 **Caddy.** Copy the [site block](../../packaging/gateway/caddy/Caddyfile) and set its hostname and two
 upstreams, or export `FORGE_SITE`, `FGA_UPSTREAM` and `FORGEJO_UPSTREAM`. Set `FGA_UPSTREAM` to
