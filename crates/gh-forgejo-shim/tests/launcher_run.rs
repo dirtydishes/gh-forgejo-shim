@@ -915,6 +915,64 @@ fn chatgpt_s_calls_step_aside_when_logged_in_and_api_graphql_launches_otherwise(
     assert_eq!(fixture.report(), "", "gh never ran");
 }
 
+/// `gh api graphql --paginate` whose query never moves its cursor sends the same body again;
+/// the launched gateway refuses the repeat, where GitHub would go on until its rate limit. Other
+/// calls, and a body that moves on, pass (parallax sol-r1#2 on #416).
+#[test]
+fn a_paginated_query_that_repeats_a_page_is_refused() {
+    let _serial = serial();
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    // gh's two pages, then the second again; each reply's error type, one a line.
+    let gh = fixture.fake_gh(
+        r#"token=$(sed -n 's/^ *oauth_token: //p' "$GH_CONFIG_DIR/hosts.yml" | head -n 1)
+ask() { curl -s --unix-socket "$GH_CONFIG_DIR/s" -H "Authorization: token $token" -H 'Content-Type: application/json' --data "$1" http://forge.test/api/graphql | grep -o '"type":"[A-Z_]*"' | sed 's/.*:"//; s/"$//'; echo .; }
+ask '{"query":"{viewer{login}}"}' > "$REPORT"
+ask '{"query":"{viewer{login}}","variables":{"endCursor":"a"}}' >> "$REPORT"
+ask '{"query":"{viewer{login}}","variables":{"endCursor":"a"}}' >> "$REPORT""#,
+    );
+    let paginate = [
+        "api",
+        "graphql",
+        "--hostname",
+        "forge.test",
+        "--paginate",
+        "-f",
+        "query={viewer{login}}",
+    ];
+    let output = fixture
+        .command(&gh, &paginate)
+        .output()
+        .expect("run wrapper");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = fixture.report();
+    let replies: Vec<&str> = report.split(".\n").collect();
+    assert_eq!(replies.len(), 4, "{report}");
+    assert!(
+        !replies[1].contains("UNPROCESSABLE"),
+        "a new cursor passes: {report}"
+    );
+    assert_eq!(
+        replies[2], "UNPROCESSABLE\n",
+        "the repeat is refused: {report}"
+    );
+
+    // Without --paginate, the same three requests all reach the gateway's own answer.
+    let output = fixture
+        .command(
+            &gh,
+            &paginate[..4]
+                .iter()
+                .chain(&paginate[5..])
+                .copied()
+                .collect::<Vec<_>>(),
+        )
+        .output()
+        .expect("run wrapper");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = fixture.report();
+    assert!(!report.contains("UNPROCESSABLE"), "{report}");
+}
+
 #[test]
 fn stepping_aside_keeps_decision_4_and_drops_token_variables() {
     let _serial = serial();

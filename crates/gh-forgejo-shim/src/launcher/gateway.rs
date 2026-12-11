@@ -2,8 +2,14 @@
 //! served host, behind a unix listener that only the launcher's own uid can use.
 
 use std::io;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::body::{to_bytes, Body, Bytes};
+use axum::extract::Request;
+use axum::http::{Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Json};
 use axum::Router;
 use fga_core::forgejo::Forgejo;
 use fga_core::map::WipPrefixes;
@@ -61,6 +67,49 @@ pub fn router(hosts: Vec<GatewayHost>) -> Result<(Router, Vec<Forgejo>), String>
     }
     let state = AppState::new(built, GHES_VERSION.to_string()).map_err(str::to_string)?;
     Ok((fga_server::app(state), clients))
+}
+
+/// The most of a GraphQL body [`refuse_repeated_pages`] reads, above fga-server's own 512 KiB
+/// limit, so the gateway still answers an oversized body with its own refusal.
+const MAX_PAGE_BODY: usize = 1024 * 1024;
+
+/// For `gh api graphql --paginate`: refuses a GraphQL request whose body repeats the one before
+/// it. gh sends each reply's `pageInfo.endCursor` back as `$endCursor`, and paging that moves on
+/// never sends one cursor twice. The same body twice means the query's first `pageInfo` belongs
+/// to a connection `$endCursor` doesn't page, and gh would ask for that page again until stopped;
+/// on GitHub only the rate limit ends it, and a forge may have none (parallax sol-r1#2 on #416).
+pub fn refuse_repeated_pages(router: Router) -> Router {
+    let last: Arc<Mutex<Option<Bytes>>> = Arc::default();
+    router.layer(middleware::from_fn(move |request: Request, next: Next| {
+        let last = last.clone();
+        async move {
+            if request.method() != Method::POST || request.uri().path() != "/api/graphql" {
+                return next.run(request).await;
+            }
+            let (parts, body) = request.into_parts();
+            let Ok(body) = to_bytes(body, MAX_PAGE_BODY).await else {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            };
+            let repeated = {
+                let mut last = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let repeated = last.as_ref() == Some(&body);
+                *last = Some(body.clone());
+                repeated
+            };
+            if repeated {
+                return Json(serde_json::json!({
+                    "data": null,
+                    "errors": [{
+                        "type": "UNPROCESSABLE",
+                        "path": [],
+                        "message": "--paginate asked for the same page twice: the query's first pageInfo must belong to the connection that takes after: $endCursor",
+                    }],
+                }))
+                .into_response();
+            }
+            next.run(Request::from_parts(parts, Body::from(body))).await
+        }
+    }))
 }
 
 /// A unix listener that drops any connection whose peer runs as another uid (§4). The 0700 run
