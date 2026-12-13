@@ -271,6 +271,21 @@ async fn the_detail_read_carries_checks_with_their_runs() {
     assert_eq!(contexts[1]["context"], "deploy");
 }
 
+/// T3 Code 0.1.16 asks for the entry even when it skips the queue timeline on Forgejo.
+#[tokio::test]
+async fn the_detail_read_returns_checks_without_a_merge_queue() {
+    let query = include_str!(
+        "../../../fixtures/clients/t3code-0.1.16-documents/query-PullRequestCore.graphql"
+    );
+    let data = execute("PullRequestCore", query, "success", core_variables()).await;
+    let pr = &data["repository"]["pullRequest"];
+    assert_eq!(pr["isInMergeQueue"], false);
+    assert_eq!(pr.get("mergeQueueEntry"), Some(&Value::Null));
+    let run = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"][0];
+    assert_eq!(run["name"], "test");
+    assert_eq!(run["conclusion"], "SUCCESS");
+}
+
 /// A watch wakes when a check finishes: the detail read shows the job completed.
 #[tokio::test]
 async fn a_finished_job_reads_as_completed() {

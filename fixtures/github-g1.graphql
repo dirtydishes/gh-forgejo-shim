@@ -520,6 +520,20 @@ type MergePullRequestPayload {
   pullRequest: PullRequest
 }
 
+type MergeQueueEntry implements Node {
+  id: ID!
+  state: MergeQueueEntryState!
+  position: Int!
+}
+
+enum MergeQueueEntryState {
+  AWAITING_CHECKS
+  LOCKED
+  MERGEABLE
+  QUEUED
+  UNMERGEABLE
+}
+
 enum MergeStateStatus {
   BEHIND
   BLOCKED
@@ -679,6 +693,7 @@ type PullRequest implements Node & Reactable {
   viewerCanDisableAutoMerge: Boolean!
   isMergeQueueEnabled: Boolean!
   isInMergeQueue: Boolean!
+  mergeQueueEntry: MergeQueueEntry
   stack: PullRequestStack
   stackEntry: PullRequestStackEntry
   timelineItems( after: String before: String first: Int itemTypes: [PullRequestTimelineItemsItemType!] last: Int since: DateTime skip: Int ): PullRequestTimelineItemsConnection!

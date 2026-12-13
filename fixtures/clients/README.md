@@ -14,6 +14,7 @@ what GitHub answered, so tests can hold the shim to the same calls.
 | `claude-code-cli-forgejo-requests.log` | Claude Code CLI 2.1.314 | The Forgejo host's access log for that fake token: Claude's own REST lookups, refused with 401 |
 | `claude-desktop-4.4212.jsonl` | Claude desktop 4.4212, running Claude Code 2.1.309 | The same flow from the desktop app: no token for the Forgejo host, then the fake one |
 | `claude-desktop-4.4212-forgejo-requests.log` | the same | The Forgejo host's access log for it |
+| `t3code-0.1.16-documents/` | T3 Code 0.1.16-nightly.20261212.6093 | The PR detail query, which now asks for a merge queue entry even on Forgejo |
 | `t3code-0.1.13-documents/` | T3 Code 0.1.13-nightly.20261125 | Every GraphQL document its GitHub driver defines, which it sends straight to `https://<host>/api/graphql` (below) |
 
 `scripts/e2e/replay.py` replays every distinct call in CI's gateway e2e job, against a Forgejo
