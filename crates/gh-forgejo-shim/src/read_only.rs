@@ -2614,9 +2614,9 @@ impl<'a> PullEnricher<'a> {
         let protection = self.protection(&source.base.ref_name)?;
         let behind = match &protection {
             Some(p) if p.block_on_outdated_branch => {
-                // By branch name: Forgejo's compare takes the branch of that name before any tag
-                // or commit, so no ref can stand in for either side, as one named like a SHA
-                // could. A head from another repository has no branch here to name.
+                // `head_holds_base` keeps the answer to the commits whose checks were read, whatever
+                // the names resolved to. Branch names, not SHAs, keep a ref named like a SHA out
+                // of the compare. A head from another repository has no branch here to name.
                 if !self.holds_branch(&source.head) || named_like_a_ref(&source.base.ref_name) {
                     return Ok(MergeStateStatus::Unknown);
                 }
