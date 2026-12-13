@@ -1,7 +1,7 @@
 //! Read-only Forgejo command handlers for managed `gh` invocations.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -2703,16 +2703,28 @@ impl<'a> PullEnricher<'a> {
 }
 
 /// Whether the head commit `head` holds the base commit `base`, from the compare's list of the
-/// head branch's own commits; `None` when the list isn't about `head`. The list must have `head`
-/// as its tip, with no listed commit built on it, or the branch moved after the PR was read and
-/// the answer would describe other commits than the ones whose checks were read. Every listed
-/// commit then comes from `head`, so `base` is in its history when it is a listed commit's parent.
+/// head branch's own commits; `None` when the list isn't wholly about `head`. Forgejo builds the
+/// list in steps, so a branch that moves meanwhile can leave in it commits from another head or a
+/// later base. So `head` must be the list's tip, with no listed commit built on it, and every
+/// listed commit must be in its history, reached through listed parents; otherwise the answer
+/// would mix other commits with the ones whose checks were read. `head` then holds `base` when
+/// `base` is a listed commit's parent.
 fn head_holds_base(commits: &[ComparedCommit], head: &str, base: &str) -> Option<bool> {
-    let built_on = |sha: &str| commits.iter().any(|c| c.parents.iter().any(|p| p == sha));
-    if !commits.iter().any(|c| c.sha == head) || built_on(head) {
+    let listed = |sha: &str| commits.iter().find(|c| c.sha == sha);
+    if listed(head).is_none() || commits.iter().any(|c| c.parents.iter().any(|p| p == head)) {
         return None;
     }
-    Some(built_on(base))
+    let mut reached = HashSet::new();
+    let mut next = vec![head];
+    while let Some(sha) = next.pop() {
+        if let Some(commit) = listed(sha).filter(|_| reached.insert(sha)) {
+            next.extend(commit.parents.iter().map(String::as_str));
+        }
+    }
+    if reached.len() != commits.len() {
+        return None;
+    }
+    Some(commits.iter().any(|c| c.parents.iter().any(|p| p == base)))
 }
 
 /// Whether `sha` is a whole SHA-1 or SHA-256 commit ID in the lowercase hex Forgejo writes.
@@ -4640,6 +4652,29 @@ mod tests {
                     "ffff00ffff00ffff00ffff00ffff00ffff00ffff",
                     vec![HEAD_SHA, BASE_SHA],
                 ),
+                (HEAD_SHA, vec!["0ld0ld"]),
+            ]),
+            ..FakeApi::default()
+        });
+
+        assert_eq!(merge_state_of(&client), "UNKNOWN");
+    }
+
+    #[test]
+    fn pr_view_reports_unknown_when_the_compare_lists_commits_outside_the_head_s_history() {
+        // The branches moved while Forgejo built the compare: the head is back on the commit
+        // whose checks were read, but the list also holds a later base commit built on the
+        // base commit, which the head itself lacks.
+        let client = as_admin(FakeApi {
+            pulls: vec![forgejo_pull(true)],
+            check_statuses: vec![check_status("success")],
+            protection: main_rule(Protection {
+                block_on_outdated_branch: true,
+                ..Protection::default()
+            }),
+            compared: Some(vec![
+                ("eeee00eeee00eeee00eeee00eeee00eeee00eeee", vec![BASE_SHA]),
+                (BASE_SHA, vec!["0ld0ld"]),
                 (HEAD_SHA, vec!["0ld0ld"]),
             ]),
             ..FakeApi::default()
