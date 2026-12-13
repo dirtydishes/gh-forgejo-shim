@@ -579,11 +579,7 @@ impl ForgejoClient {
         repo: &RepoRef,
         branch: &str,
     ) -> ForgejoResult<Option<BranchSummary>> {
-        let path = branch
-            .split('/')
-            .map(path_segment)
-            .collect::<ForgejoResult<Vec<_>>>()?
-            .join("/");
+        let path = branch_path(branch)?;
         let value = match self.request_json(
             Method::GET,
             format!("{}/branches/{path}", self.repo_api_base_url(repo)?),
@@ -598,37 +594,18 @@ impl ForgejoClient {
             .map_err(|error| ForgejoError::new(format!("invalid Forgejo response: {error}")))
     }
 
-    /// Whether a branch or tag name starts with `sha`. Forgejo's compare and
-    /// `commits/{ref}/statuses` routes take a branch or tag of that name before the commit, so
-    /// their answer for `sha` holds only when this is false.
-    pub fn ref_named_like_sha(&self, repo: &RepoRef, sha: &str) -> ForgejoResult<bool> {
-        let sha = path_segment(sha)?;
-        for kind in ["heads", "tags"] {
-            // The route matches names by prefix and answers 404 only when none starts with `sha`.
-            match self.request_json(
-                Method::GET,
-                format!("{}/git/refs/{kind}/{sha}", self.repo_api_base_url(repo)?),
-                None,
-            ) {
-                Ok(_) => return Ok(true),
-                Err(error) if error.status() == Some(404) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(false)
-    }
-
-    /// Whether `base` has commits that `head` lacks. Forgejo's compare reports no `behind_by`,
-    /// so this compares the other way round and counts the commits, as the gateway does.
-    /// A compare the forge can't make is an error, never "not behind".
+    /// Whether branch `base` has commits that branch `head` lacks, both in `repo`. Forgejo's
+    /// compare reports no `behind_by`, so this compares the other way round and counts the
+    /// commits, as the gateway does. A compare the forge can't make is an error, never "not
+    /// behind". The route takes the branches' slashes literally.
     pub fn head_behind_base(&self, repo: &RepoRef, base: &str, head: &str) -> ForgejoResult<bool> {
         let reverse = self.request_json(
             Method::GET,
             format!(
                 "{}/compare/{}...{}",
                 self.repo_api_base_url(repo)?,
-                path_segment(head)?,
-                path_segment(base)?
+                branch_path(head)?,
+                branch_path(base)?
             ),
             None,
         )?;
@@ -1086,6 +1063,15 @@ fn quote_path_segment(value: &str) -> String {
 /// `value` escaped as one segment of an API path, refused before any request when a URL parser
 /// or proxy could resolve it out of the path: [`fga_core::forgejo::climbs`], the rule the gateway
 /// applies. Escaping alone isn't enough, since `.` stays as written and a proxy may decode `%2F`.
+/// A branch name for a route that takes its slashes literally, each part checked as a segment.
+fn branch_path(branch: &str) -> ForgejoResult<String> {
+    Ok(branch
+        .split('/')
+        .map(path_segment)
+        .collect::<ForgejoResult<Vec<_>>>()?
+        .join("/"))
+}
+
 fn path_segment(value: &str) -> ForgejoResult<String> {
     if fga_core::forgejo::climbs(value) {
         return Err(ForgejoError::new(format!(
@@ -1669,60 +1655,16 @@ mod tests {
     }
 
     #[test]
-    fn ref_named_like_sha_looks_for_branches_then_tags() -> TestResult {
-        let sha = "abc123abc123abc123abc123abc123abc123abc1";
-        let (host, handle) = start_fake_server(vec![
-            FakeResponse::status(404, "Not Found", "{}"),
-            FakeResponse::json(
-                r#"{"ref":"refs/tags/abc123abc123abc123abc123abc123abc123abc1","object":{"sha":"x"}}"#,
-            ),
-            FakeResponse::status(404, "Not Found", "{}"),
-            FakeResponse::status(404, "Not Found", "{}"),
-        ])?;
-        let client = ForgejoClient::new(None).with_scheme("http");
-        let repo = RepoRef::new(host, "owner", "repo");
-        assert!(client.ref_named_like_sha(&repo, sha)?);
-        assert!(!client.ref_named_like_sha(&repo, sha)?);
-        let requests = finish_fake_server(handle)?;
-        let lines: Vec<_> = requests.iter().map(|r| r.request_line.as_str()).collect();
-        assert_eq!(
-            lines,
-            [
-                format!("GET /api/v1/repos/owner/repo/git/refs/heads/{sha} HTTP/1.1"),
-                format!("GET /api/v1/repos/owner/repo/git/refs/tags/{sha} HTTP/1.1"),
-                format!("GET /api/v1/repos/owner/repo/git/refs/heads/{sha} HTTP/1.1"),
-                format!("GET /api/v1/repos/owner/repo/git/refs/tags/{sha} HTTP/1.1"),
-            ]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn ref_named_like_sha_reports_a_refused_lookup_as_an_error() -> TestResult {
-        let (host, handle) = start_fake_server(vec![FakeResponse::status(
-            500,
-            "Internal Server Error",
-            "{}",
-        )])?;
-        let client = ForgejoClient::new(None).with_scheme("http");
-        let repo = RepoRef::new(host, "owner", "repo");
-        let result = client.ref_named_like_sha(&repo, "abc123abc123abc123abc123abc123abc123abc1");
-        finish_fake_server(handle)?;
-        assert_eq!(result.expect_err("refused").status(), Some(500));
-        Ok(())
-    }
-
-    #[test]
     fn head_behind_base_reports_a_compare_the_forge_cannot_make_as_an_error() -> TestResult {
         let (host, handle) = start_fake_server(vec![FakeResponse::status(404, "Not Found", "{}")])?;
         let client = ForgejoClient::new(None).with_scheme("http");
         let repo = RepoRef::new(host, "owner", "repo");
-        let result = client.head_behind_base(&repo, "def456", "abc123");
+        let result = client.head_behind_base(&repo, "main", "release/1.0");
         let requests = finish_fake_server(handle)?;
         assert_eq!(result.expect_err("no compare").status(), Some(404));
         assert_eq!(
             requests[0].request_line,
-            "GET /api/v1/repos/owner/repo/compare/abc123...def456 HTTP/1.1"
+            "GET /api/v1/repos/owner/repo/compare/release/1.0...main HTTP/1.1"
         );
         Ok(())
     }
