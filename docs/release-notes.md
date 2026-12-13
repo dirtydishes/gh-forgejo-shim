@@ -1,3 +1,28 @@
+# gh-forgejo-shim v0.7.4
+
+Upgrade both the wrapper and the gateway. The gateway image is
+`ghcr.io/dirtydishes/fga-server:0.7.4`. The nginx locations snippet hasn't changed since 0.7.3.
+
+- **`gh api graphql` takes `--jq`, `--template`, `--paginate` and `--slurp`.** The wrapper used to
+  run `gh api graphql` only as a bare query and refused any other flag with `"gh api" is not
+  supported for Forgejo host <host> yet`. It now launches real gh, which formats the reply and
+  pages as it does on GitHub; [commands.md](commands.md#api) says how to write a query for
+  `--paginate`. A query that asks for the same page twice stops with an error, where gh on GitHub
+  would keep asking. A mutation, or a variable read from a file or stdin (`-F n=@file`,
+  `-F n=@-`), is still refused. Thanks to @TheTrustedAdvisor, who reported #374 (#416).
+
+- **The gateway writes GraphQL keys in the order the query selects them,** as GitHub does, where
+  it used to sort them. gh's `--paginate` takes its next cursor from the first `pageInfo` in the
+  reply, so sorted keys could page the wrong connection, on one page forever. `__typename` can
+  still land ahead of a slower field before it (#417) (#416).
+
+- **T3 Code shows Forgejo pull requests and their checks again.** T3 Code 0.1.16 asks for a pull
+  request's merge queue entry. The gateway didn't know the field, so the whole pull request failed
+  to load, checks included. Forgejo has no merge queue, so the gateway now answers
+  `isInMergeQueue: false` and `mergeQueueEntry: null` (#418).
+
+The v0.7.3 notes follow.
+
 # gh-forgejo-shim v0.7.3
 
 In server mode, replace the media location you took from the 0.7.2
