@@ -188,6 +188,13 @@ pub struct Answer {
     pub body: Value,
 }
 
+/// A commit in a compare's list, with the commits it was built on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComparedCommit {
+    pub sha: String,
+    pub parents: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct ForgejoClient {
     token: Option<String>,
@@ -594,27 +601,43 @@ impl ForgejoClient {
             .map_err(|error| ForgejoError::new(format!("invalid Forgejo response: {error}")))
     }
 
-    /// Whether branch `base` has commits that branch `head` lacks, both in `repo`. Forgejo's
-    /// compare reports no `behind_by`, so this compares the other way round and counts the
-    /// commits, as the gateway does. A compare the forge can't make is an error, never "not
-    /// behind". The route takes the branches' slashes literally.
-    pub fn head_behind_base(&self, repo: &RepoRef, base: &str, head: &str) -> ForgejoResult<bool> {
-        let reverse = self.request_json(
+    /// The commits on branch `head` that branch `base` lacks, each with its parents: Forgejo's
+    /// compare `base...head`, both branches in `repo`. A compare the forge can't make is an
+    /// error. The route takes the branches' slashes literally.
+    pub fn branch_commits(
+        &self,
+        repo: &RepoRef,
+        base: &str,
+        head: &str,
+    ) -> ForgejoResult<Vec<ComparedCommit>> {
+        let compare = self.request_json(
             Method::GET,
             format!(
-                "{}/compare/{}...{}",
+                "{}/compare/{}...{}?files=false&verification=false",
                 self.repo_api_base_url(repo)?,
-                branch_path(head)?,
-                branch_path(base)?
+                branch_path(base)?,
+                branch_path(head)?
             ),
             None,
         )?;
-        reverse["total_commits"]
-            .as_u64()
-            .map(|commits| commits > 0)
-            .ok_or_else(|| {
-                ForgejoError::new("invalid Forgejo response: compare has no total_commits")
+        let invalid = || ForgejoError::new("invalid Forgejo response: compare has no commit list");
+        compare["commits"]
+            .as_array()
+            .ok_or_else(invalid)?
+            .iter()
+            .map(|commit| {
+                let sha = commit["sha"].as_str().ok_or_else(invalid)?.to_string();
+                let parents = match &commit["parents"] {
+                    Value::Null => Vec::new(),
+                    Value::Array(parents) => parents
+                        .iter()
+                        .map(|p| p["sha"].as_str().map(str::to_string).ok_or_else(invalid))
+                        .collect::<ForgejoResult<_>>()?,
+                    _ => return Err(invalid()),
+                };
+                Ok(ComparedCommit { sha, parents })
             })
+            .collect()
     }
 
     /// Every review on a PR. Forgejo pages reviews before it hides other users' pending ones,
@@ -1655,16 +1678,35 @@ mod tests {
     }
 
     #[test]
-    fn head_behind_base_reports_a_compare_the_forge_cannot_make_as_an_error() -> TestResult {
-        let (host, handle) = start_fake_server(vec![FakeResponse::status(404, "Not Found", "{}")])?;
+    fn branch_commits_list_the_head_s_commits_with_their_parents() -> TestResult {
+        let (host, handle) = start_fake_server(vec![
+            FakeResponse::json(
+                r#"{"total_commits":2,"commits":[{"sha":"m","parents":[{"sha":"h"},{"sha":"b"}]},{"sha":"h","parents":[{"sha":"o"}]}]}"#,
+            ),
+            FakeResponse::status(404, "Not Found", "{}"),
+        ])?;
         let client = ForgejoClient::new(None).with_scheme("http");
         let repo = RepoRef::new(host, "owner", "repo");
-        let result = client.head_behind_base(&repo, "main", "release/1.0");
+        let commits = client.branch_commits(&repo, "main", "release/1.0")?;
+        let refused = client.branch_commits(&repo, "main", "gone");
         let requests = finish_fake_server(handle)?;
-        assert_eq!(result.expect_err("no compare").status(), Some(404));
+        assert_eq!(
+            commits,
+            [
+                ComparedCommit {
+                    sha: "m".into(),
+                    parents: vec!["h".into(), "b".into()]
+                },
+                ComparedCommit {
+                    sha: "h".into(),
+                    parents: vec!["o".into()]
+                },
+            ]
+        );
+        assert_eq!(refused.expect_err("no compare").status(), Some(404));
         assert_eq!(
             requests[0].request_line,
-            "GET /api/v1/repos/owner/repo/compare/release/1.0...main HTTP/1.1"
+            "GET /api/v1/repos/owner/repo/compare/main...release/1.0?files=false&verification=false HTTP/1.1"
         );
         Ok(())
     }
