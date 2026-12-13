@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use fga_core::forgejo::{
-    named_like_a_ref, BranchSummary, CommitStatus, Protection, PullRequest, Review,
+    named_like_a_ref, Branch, BranchSummary, CommitStatus, Protection, PullRequest, Review,
 };
 use fga_core::map::{self, MergeStateStatus, MergeableState, PullRequestState};
 use serde_json::{json, Value};
@@ -71,7 +71,6 @@ trait ForgejoApi {
         repo: &ForgejoRepoRef,
         branch: &str,
     ) -> ForgejoResult<Option<BranchSummary>>;
-    fn ref_named_like_sha(&self, repo: &ForgejoRepoRef, sha: &str) -> ForgejoResult<bool>;
     fn head_behind_base(
         &self,
         repo: &ForgejoRepoRef,
@@ -189,10 +188,6 @@ impl ForgejoApi for ForgejoClient {
         branch: &str,
     ) -> ForgejoResult<Option<BranchSummary>> {
         ForgejoClient::get_branch_summary(self, repo, branch)
-    }
-
-    fn ref_named_like_sha(&self, repo: &ForgejoRepoRef, sha: &str) -> ForgejoResult<bool> {
-        ForgejoClient::ref_named_like_sha(self, repo, sha)
     }
 
     fn head_behind_base(
@@ -2619,14 +2614,17 @@ impl<'a> PullEnricher<'a> {
         let protection = self.protection(&source.base.ref_name)?;
         let behind = match &protection {
             Some(p) if p.block_on_outdated_branch => {
-                // The compare takes a branch or tag named like either commit before the commit.
-                for sha in [&source.head.sha, &source.base.sha] {
-                    if self.client.ref_named_like_sha(self.repo, sha)? {
-                        return Ok(MergeStateStatus::Unknown);
-                    }
+                // By branch name: Forgejo's compare takes the branch of that name before any tag
+                // or commit, so no ref can stand in for either side, as one named like a SHA
+                // could. A head from another repository has no branch here to name.
+                if !self.holds_branch(&source.head) || named_like_a_ref(&source.base.ref_name) {
+                    return Ok(MergeStateStatus::Unknown);
                 }
-                self.client
-                    .head_behind_base(self.repo, &source.base.sha, &source.head.sha)?
+                self.client.head_behind_base(
+                    self.repo,
+                    &source.base.ref_name,
+                    &source.head.ref_name,
+                )?
             }
             _ => false,
         };
@@ -2647,6 +2645,17 @@ impl<'a> PullEnricher<'a> {
             decision,
             behind,
         ))
+    }
+
+    /// Whether `branch` lives in this repository, so the compare can name it.
+    fn holds_branch(&self, branch: &Branch) -> bool {
+        branch.repo.as_ref().is_some_and(|repo| {
+            repo.owner.login.eq_ignore_ascii_case(&self.repo.owner)
+                && repo
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&self.repo.repo))
+        })
     }
 
     /// The gateway's `Session::protection`: a repository admin reads the rule itself; anyone
@@ -3080,8 +3089,6 @@ mod tests {
         behind: bool,
         /// Whether the forge can't make the compare.
         compare_fails: bool,
-        /// SHAs that a branch or tag name starts with.
-        shadowed_shas: Vec<&'static str>,
         /// Whether reading the head's statuses fails, as when the API can't be reached.
         statuses_fail: bool,
         reviews: Vec<Value>,
@@ -3124,7 +3131,6 @@ mod tests {
                 branch_summary: None,
                 behind: false,
                 compare_fails: false,
-                shadowed_shas: Vec::new(),
                 statuses_fail: false,
                 reviews: Vec::new(),
                 merge_reads: RefCell::new(Vec::new()),
@@ -3314,11 +3320,6 @@ mod tests {
                 .map(|summary| serde_json::from_value(summary).expect("valid branch summary")))
         }
 
-        fn ref_named_like_sha(&self, _repo: &ForgejoRepoRef, sha: &str) -> ForgejoResult<bool> {
-            self.merge_reads.borrow_mut().push("refs");
-            Ok(self.shadowed_shas.contains(&sha))
-        }
-
         fn head_behind_base(
             &self,
             _repo: &ForgejoRepoRef,
@@ -3326,7 +3327,7 @@ mod tests {
             head: &str,
         ) -> ForgejoResult<bool> {
             self.merge_reads.borrow_mut().push("compare");
-            assert_eq!((base, head), (BASE_SHA, HEAD_SHA));
+            assert_eq!((base, head), ("main", "feature"));
             if self.compare_fails {
                 return Err(ForgejoError::http(
                     404,
@@ -4412,14 +4413,7 @@ mod tests {
         assert_eq!(merge_state_of(&client), "BEHIND");
         assert_eq!(
             *client.merge_reads.borrow(),
-            [
-                "statuses",
-                "repo",
-                "branch_protections",
-                "refs",
-                "refs",
-                "compare"
-            ]
+            ["statuses", "repo", "branch_protections", "compare"]
         );
     }
 
@@ -4579,24 +4573,22 @@ mod tests {
     }
 
     #[test]
-    fn pr_view_reports_unknown_when_a_branch_or_tag_is_named_like_a_compared_commit() {
-        // Forgejo's compare takes a branch or tag of that name before the commit, so the answer
-        // could describe other commits.
-        for shadowed in [HEAD_SHA, BASE_SHA] {
-            let client = as_admin(FakeApi {
-                pulls: vec![forgejo_pull(true)],
-                check_statuses: vec![check_status("success")],
-                protection: main_rule(Protection {
-                    block_on_outdated_branch: true,
-                    ..Protection::default()
-                }),
-                shadowed_shas: vec![shadowed],
-                ..FakeApi::default()
-            });
+    fn pr_view_reports_unknown_for_an_outdated_branch_rule_on_a_pr_from_a_fork() {
+        // The fork's branch isn't in this repository, so there is no branch name to compare.
+        let mut pull = forgejo_pull(true);
+        pull["head"]["repo"]["owner"]["login"] = json!("someone-else");
+        let client = as_admin(FakeApi {
+            pulls: vec![pull],
+            check_statuses: vec![check_status("success")],
+            protection: main_rule(Protection {
+                block_on_outdated_branch: true,
+                ..Protection::default()
+            }),
+            ..FakeApi::default()
+        });
 
-            assert_eq!(merge_state_of(&client), "UNKNOWN", "{shadowed}");
-            assert!(!client.merge_reads.borrow().contains(&"compare"));
-        }
+        assert_eq!(merge_state_of(&client), "UNKNOWN");
+        assert!(!client.merge_reads.borrow().contains(&"compare"));
     }
 
     #[test]
