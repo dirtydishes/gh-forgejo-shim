@@ -602,8 +602,8 @@ impl ForgejoClient {
     }
 
     /// The commits on branch `head` that branch `base` lacks, each with its parents: Forgejo's
-    /// compare `base...head`, both branches in `repo`. A compare the forge can't make is an
-    /// error. The route takes the branches' slashes literally.
+    /// compare `base...head`, both branches in `repo`. A compare the forge can't make, or whose
+    /// list doesn't hold as many commits as it counts, is an error. The route takes the branches' slashes literally.
     pub fn branch_commits(
         &self,
         repo: &RepoRef,
@@ -621,9 +621,14 @@ impl ForgejoClient {
             None,
         )?;
         let invalid = || ForgejoError::new("invalid Forgejo response: compare has no commit list");
-        compare["commits"]
-            .as_array()
-            .ok_or_else(invalid)?
+        let commits = compare["commits"].as_array().ok_or_else(invalid)?;
+        // A list cut short could drop the oldest commit, the one built on the base.
+        if compare["total_commits"].as_u64() != Some(commits.len() as u64) {
+            return Err(ForgejoError::new(
+                "invalid Forgejo response: compare lists fewer commits than it counts",
+            ));
+        }
+        commits
             .iter()
             .map(|commit| {
                 let sha = commit["sha"].as_str().ok_or_else(invalid)?.to_string();
@@ -1674,6 +1679,22 @@ mod tests {
                 )
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn branch_commits_refuse_a_list_shorter_than_its_count() -> TestResult {
+        let (host, handle) = start_fake_server(vec![FakeResponse::json(
+            r#"{"total_commits":3,"commits":[{"sha":"h","parents":[{"sha":"o"}]}]}"#,
+        )])?;
+        let client = ForgejoClient::new(None).with_scheme("http");
+        let repo = RepoRef::new(host, "owner", "repo");
+        let result = client.branch_commits(&repo, "main", "feature");
+        finish_fake_server(handle)?;
+        assert!(
+            result.is_err(),
+            "a cut list would hide the commit the base hangs from"
+        );
         Ok(())
     }
 
