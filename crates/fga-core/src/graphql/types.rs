@@ -647,6 +647,21 @@ pub struct Comparison {
     /// The base's commits that the head lacks.
     pub behind_by: i32,
 }
+/// T3 Code selects these fields even on hosts without a merge queue. Forgejo has no entries.
+#[derive(SimpleObject)]
+pub struct MergeQueueEntry {
+    pub id: ID,
+    pub state: MergeQueueEntryState,
+    pub position: i32,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
+pub enum MergeQueueEntryState {
+    AwaitingChecks,
+    Locked,
+    Mergeable,
+    Queued,
+    Unmergeable,
+}
 /// Forgejo has no stacked pull requests, so `PullRequest.stack` and `stackEntry` are always null.
 #[derive(SimpleObject)]
 pub struct PullRequestStack {

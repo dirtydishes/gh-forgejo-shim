@@ -463,6 +463,9 @@ impl PullRequest {
     async fn is_in_merge_queue(&self) -> bool {
         false
     }
+    async fn merge_queue_entry(&self) -> Option<MergeQueueEntry> {
+        None
+    }
     async fn stack(&self) -> Option<PullRequestStack> {
         None
     }

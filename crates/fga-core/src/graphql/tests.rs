@@ -71,6 +71,7 @@ fn refused_by_a_limit(errors: &[ServerError]) -> bool {
 
 /// T3 Code's GraphQL documents, as its build renders them (`fixtures/clients/README.md`).
 const T3_DOCUMENTS: &str = "fixtures/clients/t3code-0.1.13-documents";
+const T3_0_1_16: &str = "fixtures/clients/t3code-0.1.16-documents";
 
 /// The documents T3 Code sends to show a pull request, run `pull_request_read`, and poll a
 /// watched one, each at the largest batch it aliases. T3 Code fails the whole read when a
@@ -96,11 +97,15 @@ const T3_PULL_REQUEST_READS: [&str; 15] = [
 #[tokio::test]
 async fn t3_codes_pull_request_reads_validate() {
     let mut failed = Vec::new();
-    for name in T3_PULL_REQUEST_READS {
-        let query = std::fs::read_to_string(root().join(T3_DOCUMENTS).join(name)).expect(name);
+    for (dir, name) in T3_PULL_REQUEST_READS
+        .map(|name| (T3_DOCUMENTS, name))
+        .into_iter()
+        .chain([(T3_0_1_16, "query-PullRequestCore.graphql")])
+    {
+        let query = std::fs::read_to_string(root().join(dir).join(name)).expect(name);
         if let Err(errors) = validate(builder(), &query).await {
             let messages: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
-            failed.push(format!("{name}: {}", messages.join("; ")));
+            failed.push(format!("{dir}/{name}: {}", messages.join("; ")));
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
@@ -122,6 +127,7 @@ fn documents() -> Vec<(String, String)> {
         "fixtures/gh-every-field",
         "crates/fga-core/tests/fixtures/chatgpt",
         T3_DOCUMENTS,
+        T3_0_1_16,
     ] {
         let mut paths: Vec<PathBuf> = std::fs::read_dir(root().join(dir))
             .expect("fixture directory")
