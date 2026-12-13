@@ -2603,6 +2603,11 @@ impl<'a> PullEnricher<'a> {
         if !full_commit_id(&source.head.sha) || !full_commit_id(&source.base.sha) {
             return Ok(MergeStateStatus::Unknown);
         }
+        // Forgejo also still lists a PR whose head branch was deleted, with the saved commit as
+        // its head, and refuses to merge it. An AGit PR has no head branch to check either.
+        if !source.head.exists() {
+            return Ok(MergeStateStatus::Unknown);
+        }
         // By SHA, so a branch or tag named like the head can't stand in for it.
         let statuses = self
             .client
@@ -4288,8 +4293,17 @@ mod tests {
                 "full_name": "Alice Example",
                 "avatar_url": "https://git.example.com/avatars/1",
             },
-            "head": {"label": "feature", "ref": "feature", "sha": HEAD_SHA, "repo": null},
-            "base": {"label": "main", "ref": "main", "sha": BASE_SHA, "repo": null},
+            "head": {"label": "feature", "ref": "feature", "sha": HEAD_SHA, "repo": base_repo()},
+            "base": {"label": "main", "ref": "main", "sha": BASE_SHA, "repo": base_repo()},
+        })
+    }
+
+    /// The repository the fake serves, as a PR's `head.repo` or `base.repo`.
+    fn base_repo() -> Value {
+        json!({
+            "id": 99,
+            "name": "repo",
+            "owner": {"id": 2, "login": "owner", "avatar_url": ""},
         })
     }
 
@@ -4538,6 +4552,22 @@ mod tests {
         // SHA. An admin's rule list then holds no rule for the base, which looks unprotected.
         let mut pull = forgejo_pull(true);
         pull["base"]["sha"] = json!("");
+        let client = as_admin(FakeApi {
+            pulls: vec![pull],
+            check_statuses: vec![check_status("success")],
+            ..FakeApi::default()
+        });
+
+        assert_eq!(merge_state_of(&client), "UNKNOWN");
+        assert!(client.merge_reads.borrow().is_empty());
+    }
+
+    #[test]
+    fn pr_view_reports_unknown_while_forgejo_still_lists_a_pr_whose_head_was_deleted() {
+        // Forgejo returns the PR with its saved commit as the head and `refs/pull/N/head` in
+        // place of the branch, but refuses to merge it.
+        let mut pull = forgejo_pull(true);
+        pull["head"]["ref"] = json!("refs/pull/8/head");
         let client = as_admin(FakeApi {
             pulls: vec![pull],
             check_statuses: vec![check_status("success")],
