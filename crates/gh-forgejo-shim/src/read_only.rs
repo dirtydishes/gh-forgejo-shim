@@ -51,11 +51,6 @@ trait ForgejoApi {
         number: u64,
     ) -> ForgejoResult<Option<String>>;
     fn list_commit_statuses(&self, repo: &ForgejoRepoRef, sha: &str) -> ForgejoResult<Vec<Value>>;
-    fn list_check_statuses(
-        &self,
-        repo: &ForgejoRepoRef,
-        sha: &str,
-    ) -> ForgejoResult<Vec<CommitStatus>>;
     fn list_statuses_by_sha(
         &self,
         repo: &ForgejoRepoRef,
@@ -153,14 +148,6 @@ impl ForgejoApi for ForgejoClient {
 
     fn list_commit_statuses(&self, repo: &ForgejoRepoRef, sha: &str) -> ForgejoResult<Vec<Value>> {
         ForgejoClient::list_commit_statuses(self, repo, sha)
-    }
-
-    fn list_check_statuses(
-        &self,
-        repo: &ForgejoRepoRef,
-        sha: &str,
-    ) -> ForgejoResult<Vec<CommitStatus>> {
-        ForgejoClient::list_check_statuses(self, repo, sha)
     }
 
     fn list_statuses_by_sha(
@@ -1112,7 +1099,17 @@ fn run_checks(
         writeln!(stderr, "no commit found on the pull request")?;
         return Ok(1);
     };
-    let statuses = client.list_check_statuses(&target_repo, &sha)?;
+    // Forgejo takes only a full commit ID as given; it looks anything else up as a branch or tag
+    // first, which could stand in another commit's statuses.
+    if !full_commit_id(&sha) {
+        writeln!(
+            stderr,
+            "the pull request's head commit {sha} is not a full commit ID"
+        )?;
+        return Ok(1);
+    }
+    // By SHA: `commits/{ref}/statuses` would also resolve a branch or tag named like the head.
+    let statuses = client.list_statuses_by_sha(&target_repo, &sha)?;
     let head = pull
         .pointer("/head/ref")
         .and_then(Value::as_str)
@@ -3250,18 +3247,6 @@ mod tests {
             Ok(self.statuses.clone())
         }
 
-        fn list_check_statuses(
-            &self,
-            repo: &ForgejoRepoRef,
-            sha: &str,
-        ) -> ForgejoResult<Vec<CommitStatus>> {
-            self.read(repo);
-            // `commits/{ref}/statuses`, which resolves a branch or tag before the SHA.
-            self.merge_reads.borrow_mut().push("statuses_by_ref");
-            assert_eq!(sha, "abc123");
-            Ok(self.check_statuses.clone())
-        }
-
         fn list_statuses_by_sha(
             &self,
             repo: &ForgejoRepoRef,
@@ -4192,6 +4177,30 @@ mod tests {
         assert_eq!(code, 0, "failure JSON also exits zero: {stderr}");
     }
 
+    /// Forgejo's `commits/{ref}/statuses` looks for a branch or tag named like the SHA before the
+    /// commit, so one pushed under the head's SHA could stand in its own statuses.
+    #[test]
+    fn pr_checks_read_the_head_s_statuses_by_sha_alone() {
+        let mut client = checks_api();
+        client.check_statuses = vec![check_status("success")];
+        let (code, _, stderr) = run_fake(&["pr", "checks", "8"], &client, Some("token"), None);
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(*client.merge_reads.borrow(), ["statuses"]);
+    }
+
+    /// Forgejo looks up anything but a full commit ID as a name first, even on `statuses/{sha}`.
+    #[test]
+    fn pr_checks_refuse_a_head_that_is_not_a_full_commit_id() {
+        let mut client = checks_api();
+        client.pulls[0]["head"]["sha"] = json!("abc123");
+        client.check_statuses = vec![check_status("success")];
+        let (code, stdout, stderr) = run_fake(&["pr", "checks", "8"], &client, Some("token"), None);
+        assert_eq!(code, 1, "{stdout}");
+        assert_eq!(stdout, "");
+        assert!(stderr.contains("abc123"), "{stderr}");
+        assert!(client.merge_reads.borrow().is_empty());
+    }
+
     #[test]
     fn pr_checks_required_uses_base_branch_protection_and_core_globs() {
         let mut client = checks_api();
@@ -4258,7 +4267,7 @@ mod tests {
     fn checks_api() -> FakeApi {
         FakeApi {
             pulls: vec![
-                json!({"number":8,"head":{"ref":"feature","sha":"abc123"},"base":{"ref":"main"}}),
+                json!({"number":8,"head":{"ref":"feature","sha":HEAD_SHA},"base":{"ref":"main"}}),
             ],
             ..FakeApi::default()
         }
@@ -4716,7 +4725,7 @@ mod tests {
     #[test]
     fn pr_checks_and_diff_use_statuses_and_files() {
         let client = FakeApi {
-            pulls: vec![json!({"number": 8, "head": {"ref": "feature", "sha": "abc123"}})],
+            pulls: vec![json!({"number": 8, "head": {"ref": "feature", "sha": HEAD_SHA}})],
             check_statuses: vec![serde_json::from_value(json!({
                 "id": 1,
                 "context": "ci/test",
@@ -5798,7 +5807,7 @@ mod tests {
             pulls: vec![json!({
                 "number": 1,
                 "html_url": "https://git.example.com/target/project/pulls/1",
-                "head": {"ref": "feature", "sha": "abc123"},
+                "head": {"ref": "feature", "sha": HEAD_SHA},
                 "base": {"ref": "main"},
             })],
             issues: vec![json!({
