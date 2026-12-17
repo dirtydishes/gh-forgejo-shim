@@ -135,7 +135,10 @@ pub struct OpenedPull {
 fn from_fork(pull: &PullRequest, owner: &str, repo: &str) -> bool {
     pull.head.repo.as_ref().is_some_and(|head| {
         !head.owner.login.eq_ignore_ascii_case(owner)
-            || head.name.as_ref().is_some_and(|name| name != repo)
+            || head
+                .name
+                .as_ref()
+                .is_some_and(|name| !name.eq_ignore_ascii_case(repo))
     })
 }
 

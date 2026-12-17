@@ -27,7 +27,7 @@ const OTHER: &str = "4444444444444444444444444444444444444444";
 fn branch_sha(name: &str) -> Option<&'static str> {
     match name {
         "main" | "same" => Some(BASE),
-        "feature" | "feature/topic" | "draft-work" | "dup" | "denied"
+        "case" | "disabled" | "feature" | "feature/topic" | "draft-work" | "dup" | "denied"
         | "boom" => Some(HEAD),
         "behind" => Some(OLD),
         "release/next" => Some(OTHER),
@@ -192,7 +192,13 @@ async fn start(prefixes: WipPrefixes, media: bool) -> (String, Arc<Mutex<Recorde
                         )
                             .into_response(),
                         "boom" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-                        "fork:gone" => not_found(),
+                        "fork:gone" | "disabled" => not_found(),
+                        "case" => {
+                            let mut created = pull(7, &title, &head, &base);
+                            created["head"]["repo"]["name"] = json!("R");
+                            created["base"]["repo"]["name"] = json!("R");
+                            (StatusCode::CREATED, Json(created)).into_response()
+                        }
                         _ if head == base => (
                             StatusCode::UNPROCESSABLE_ENTITY,
                             Json(json!({"message":"Invalid PullRequest: There are no changes between the head and the base","url":"https://forge.test/api/swagger"})),
@@ -628,9 +634,18 @@ async fn renamed_fork_is_resolved_by_forgejo() {
 }
 
 #[tokio::test]
+async fn repository_case_does_not_trigger_a_fork_edit() {
+    let (gateway, recorded) = start(WipPrefixes::default(), false).await;
+    let reply = create(&gateway, "r", t3_request("case")).await;
+    assert_eq!(reply.status, 201);
+    assert!(recorded.lock().unwrap().edits.is_empty());
+}
+
+#[tokio::test]
 async fn renamed_fork_with_no_commits_makes_no_write() {
     let (gateway, recorded) = start(WipPrefixes::default(), false).await;
     let reply = create(&gateway, "r", t3_request("renamed:main")).await;
     assert_eq!(reply.status, 422);
     assert!(recorded.lock().unwrap().creates.is_empty());
 }
+
