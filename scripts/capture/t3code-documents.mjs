@@ -165,7 +165,7 @@ if (operations.length === 0) {
 }
 // T3 Code's GitHubGraphQlAuth, which leaves mutations as they are:
 // `query.replace(/^query \w+(?:\([^{}]*\))?\{/, '$&rateLimit{cost} ')`.
-const costed = src.includes('`$&rateLimit{cost} `') || src.includes("'$&rateLimit{cost} '");
+const costed = ['`', "'", '"'].some((quote) => src.includes(`${quote}$&rateLimit{cost} ${quote}`));
 const send = (kind, document) =>
   kind === 'query' && costed ? document.replace(/^query \w+(?:\([^{}]*\))?\{/, '$&rateLimit{cost} ') : document;
 // Reads every document before writing any, so a refusal leaves no partial set behind.
