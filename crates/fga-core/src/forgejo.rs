@@ -14,13 +14,13 @@ use tokio::sync::OnceCell;
 use url::Url;
 
 mod cache;
-mod compare;
+mod commit_id;
 mod glob;
 mod reads;
 mod types;
 mod writes;
 use cache::SessionCache;
-pub use compare::*;
+pub use commit_id::*;
 pub use types::*;
 pub use writes::*;
 
@@ -952,28 +952,36 @@ impl Session {
         }
     }
 
-    /// The commits on branch `head` that branch `base` lacks, each with its parents: the compare
-    /// `base...head`, both branches in `owner/repo`. Forgejo looks a name up as a branch before a
-    /// tag or commit (`routers/api/v1/repo/pull.go` `parseCompareInfo`), so naming branches rather
-    /// than SHAs keeps a branch or tag named like a SHA out of it. The route takes the branches'
-    /// slashes literally. `None` when Forgejo can't compare them (a branch is gone, or a name can't
-    /// go in a path) or lists fewer commits than it counts.
-    pub async fn branch_commits(
+    /// Whether head commit `head` lacks base commit `base`: whether `commits?sha={base}&not={head}`
+    /// lists any commit. Forgejo answers that with `git log {base} --not {head}`
+    /// (`routers/api/v1/repo/commits.go` `GetAllCommits`), and git reads a full commit ID as that
+    /// commit even where a branch or tag shares its name. So the answer is about these two commits
+    /// alone, however the PR's branches have moved since they were read. One listed commit settles
+    /// it, so the read asks for one. An empty list proves `head` holds `base`. `None` when either
+    /// isn't a full commit ID, or Forgejo can't find `base`.
+    pub async fn head_lacks_base(
         &self,
         owner: &str,
         repo: &str,
         base: &str,
         head: &str,
-    ) -> Result<Option<Vec<ComparedCommit>>, Error> {
-        let range = format!("{base}...{head}");
-        let mut segments = vec!["repos", owner, repo, "compare"];
-        segments.extend(range.split('/'));
+    ) -> Result<Option<bool>, Error> {
+        if !full_commit_id(base) || !full_commit_id(head) {
+            return Ok(None);
+        }
         let query = [
-            ("files", "false".to_string()),
+            ("sha", base.to_string()),
+            ("not", head.to_string()),
+            ("limit", "1".to_string()),
+            ("stat", "false".to_string()),
             ("verification", "false".to_string()),
+            ("files", "false".to_string()),
         ];
-        match self.get::<serde_json::Value>(&segments, &query).await {
-            Ok(compare) => Ok(compared_commits(&compare).ok()),
+        match self
+            .get::<Vec<serde_json::Value>>(&["repos", owner, repo, "commits"], &query)
+            .await
+        {
+            Ok(commits) => Ok(Some(!commits.is_empty())),
             Err(Error::NotFound) => Ok(None),
             Err(e) => Err(e),
         }
