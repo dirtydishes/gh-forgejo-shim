@@ -420,26 +420,42 @@ pub async fn create_pull(
         Err(Error::NotFound) => return invalid("base"),
         Err(error) => return rest_error(error),
     };
-    // Forgejo finds a fork by owner, even after a rename. Only compare a repository we
-    // can identify as the actual fork. Never substitute a different explicitly named head.
-    let source = if same_repository {
-        Some((owner.as_str(), name.as_str()))
-    } else {
-        let user = head_owner.unwrap_or(&owner);
-        let repo = new.head_repo.as_deref().unwrap_or(&name);
-        match session.repository(user, repo).await {
-            Ok(fork)
-                if fork.parent.as_ref().is_some_and(|p| p.id == repository.id)
-                    && fork.owner.login.eq_ignore_ascii_case(user) =>
-            {
-                Some((user, repo))
-            }
-            Err(error) if !matches!(error, Error::NotFound) => return rest_error(error),
-            _ if new.head_repo.is_some() => return invalid("head_repo"),
-            _ => None,
+    // Forgejo selects a fork by owner, not by the base repository's name.
+    // Read the base's forks rather than following a redirect from a guessed name.
+    let fork;
+    let (user, repo) = if let Some(user) = head_owner.filter(|_| !same_repository) {
+        #[derive(Deserialize)]
+        struct ForkOwner {
+            login: String,
         }
+        #[derive(Deserialize)]
+        struct Fork {
+            owner: ForkOwner,
+            name: String,
+        }
+        let forks: Vec<Fork> = match session.pages(&["repos", &owner, &name, "forks"], &[]).await {
+            Ok(forks) => forks,
+            Err(error) => return rest_error(error),
+        };
+        let Some(found) = forks
+            .into_iter()
+            .find(|f| f.owner.login.eq_ignore_ascii_case(user))
+        else {
+            return invalid("head");
+        };
+        fork = found;
+        if new
+            .head_repo
+            .as_deref()
+            .is_some_and(|r| !r.eq_ignore_ascii_case(&fork.name))
+        {
+            return invalid("head_repo");
+        }
+        (user, fork.name.as_str())
+    } else {
+        (owner.as_str(), name.as_str())
     };
-    if let Some((user, repo)) = source {
+    {
         let head_commit = match session.resolve_commit(user, repo, head_branch).await {
             Ok(commit) => commit,
             Err(Error::NotFound) => return invalid("head"),

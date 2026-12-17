@@ -27,7 +27,8 @@ const OTHER: &str = "4444444444444444444444444444444444444444";
 fn branch_sha(name: &str) -> Option<&'static str> {
     match name {
         "main" | "same" => Some(BASE),
-        "feature" | "feature/topic" | "draft-work" | "dup" | "denied" | "boom" => Some(HEAD),
+        "feature" | "feature/topic" | "draft-work" | "dup" | "denied"
+        | "boom" => Some(HEAD),
         "behind" => Some(OLD),
         "release/next" => Some(OTHER),
         _ => None,
@@ -120,6 +121,16 @@ async fn start(prefixes: WipPrefixes, media: bool) -> (String, Arc<Mutex<Recorde
                 "gone" => not_found(),
                 _ => Json(commit(branch_sha(&rev).unwrap_or(HEAD))).into_response(),
             }
+        }))
+        .route("/api/v1/repos/renamed/r", get(|| async {
+            (StatusCode::TEMPORARY_REDIRECT, [("location", "/api/v1/repos/renamed/new-name")])
+        }))
+        .route("/api/v1/repos/o/r/forks", get(|| async {
+            Json(json!([{"owner":{"login":"fork"},"name":"r"},
+                {"owner":{"login":"renamed"},"name":"new-name"}]))
+        }))
+        .route("/api/v1/repos/renamed/new-name/git/commits/{rev}", get(|Path(rev): Path<String>| async move {
+            Json(commit(branch_sha(&rev).unwrap_or(HEAD)))
         }))
         // A private repository this token can't see: every read is a bare 404.
         .route("/api/v1/repos/o/hidden", get(move || async move { not_found() }))
@@ -606,4 +617,20 @@ async fn usage_reports_keep_the_rest_repos_pulls_name() {
         !counts.unsupported.contains_key("rest:repos.pulls"),
         "{counts:?}"
     );
+}
+
+#[tokio::test]
+async fn renamed_fork_is_resolved_by_forgejo() {
+    let (gateway, recorded) = start(WipPrefixes::default(), false).await;
+    let reply = create(&gateway, "r", t3_request("renamed:feature")).await;
+    assert_eq!(reply.status, 201);
+    assert_eq!(recorded.lock().unwrap().creates.len(), 1);
+}
+
+#[tokio::test]
+async fn renamed_fork_with_no_commits_makes_no_write() {
+    let (gateway, recorded) = start(WipPrefixes::default(), false).await;
+    let reply = create(&gateway, "r", t3_request("renamed:main")).await;
+    assert_eq!(reply.status, 422);
+    assert!(recorded.lock().unwrap().creates.is_empty());
 }
