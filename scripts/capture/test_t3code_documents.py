@@ -16,7 +16,7 @@ def extract(bundle):
     """Runs the script on `bundle` and returns (exit code, output, {file name: document})."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "bundle.mjs"
-        path.write_text(bundle, encoding="utf-8")
+        path.write_bytes(bundle.encode("utf-8"))
         out = Path(tmp) / "out"
         try:
             run = subprocess.run(
@@ -25,7 +25,7 @@ def extract(bundle):
             )
         except subprocess.TimeoutExpired:
             raise AssertionError(f"still running after {SECONDS} s") from None
-        documents = {f.name: f.read_text(encoding="utf-8") for f in out.glob("*.graphql")} if out.exists() else {}
+        documents = {f.name: f.read_bytes().decode("utf-8") for f in out.glob("*.graphql")} if out.exists() else {}
         return run.returncode, run.stdout + run.stderr, documents
 
 
@@ -229,6 +229,50 @@ class RateLimitCost(unittest.TestCase):
                 "mutation-Change.graphql": "mutation Change($a:Int){b}\n",
             },
         )
+
+
+def minified(text):
+    """A minified bundle whose `Other` query holds `text` as written in JavaScript source."""
+    return CORE + "q(`Other`,{document:`query Other{a(b:\"" + text + "\")}`});"
+
+
+class JavaScriptEscapes(unittest.TestCase):
+    """Each escape decodes as JavaScript decodes it, or the script refuses it."""
+
+    def assertDecodes(self, text, value):
+        code, output, documents = extract(minified(text))
+        self.assertEqual(code, 0, output)
+        self.assertEqual(documents.get("query-Other.graphql"), f'query Other{{a(b:"{value}")}}\n')
+
+    def assertRefuses(self, text, message):
+        code, output, documents = extract(minified(text))
+        self.assertNotEqual(code, 0, output)
+        self.assertIn(message, output)
+        self.assertEqual(documents, {})
+
+    def test_code_points_with_leading_zeros(self):
+        self.assertDecodes("\\u{41}\\u{0000000000041}\\u{1F389}", "AA\U0001f389")
+
+    def test_code_point_past_unicode(self):
+        self.assertRefuses("\\u{110000}", "bad \\u escape")
+
+    def test_short_escapes(self):
+        self.assertRefuses("\\u12", "bad \\u escape")
+        self.assertRefuses("\\x4", "bad \\x escape")
+
+    def test_line_continuations(self):
+        self.assertDecodes("a\\\nb\\\r\nc\\\rd\\\u2028e\\\u2029f", "abcdef")
+
+    def test_template_line_ends_become_line_feeds(self):
+        self.assertDecodes("a\r\nb\rc", "a\nb\nc")
+
+    def test_null(self):
+        self.assertDecodes("a\\0b", "a\0b")
+
+    def test_octal(self):
+        for escape in ("\\00", "\\01", "\\1", "\\7", "\\8", "\\9"):
+            with self.subTest(escape=escape):
+                self.assertRefuses("a" + escape, "unsupported escape")
 
 
 if __name__ == "__main__":
