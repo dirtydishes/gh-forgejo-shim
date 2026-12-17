@@ -67,8 +67,13 @@ function literalEnd(s, start) {
 }
 // Reads the JavaScript string that opens at `start`, decoding its escapes, and returns its value
 // and the index after its closing quote. Throws, rather than reading past the end, on a string that
-// never closes. None of these strings interpolates.
-const escapes = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', 0: '\0', '\n': '', '\r': '' };
+// never closes, and rather than guess, on an escape JavaScript reads differently by context: an
+// octal escape, `\8` or `\9`. None of these strings interpolates.
+const escapes = {
+  b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v',
+  '\n': '', '\r': '', '\u2028': '', '\u2029': '',
+};
+const codeEscapes = { x: /[0-9A-Fa-f]{2}/y, u: /\{([0-9A-Fa-f]+)\}|[0-9A-Fa-f]{4}/y };
 function readString(s, start) {
   const quote = s[start];
   let value = '';
@@ -77,19 +82,28 @@ function readString(s, start) {
     if (c === quote) return { value, end: i + 1 };
     if (quote === '`' && c === '$' && s[i + 1] === '{') throw new Error('interpolated template');
     if (c !== '\\') {
-      value += c;
+      // A template reads a CRLF or CR line end as LF.
+      if (quote === '`' && c === '\r') {
+        value += '\n';
+        if (s[i + 1] === '\n') i++;
+      } else value += c;
       continue;
     }
     if (++i >= s.length) break;
     const e = s[i];
-    const hex = e === 'x' ? /^[0-9A-Fa-f]{2}/ : e === 'u' ? /^(?:[0-9A-Fa-f]{4}|\{[0-9A-Fa-f]+\})/ : null;
-    if (hex) {
-      const digits = hex.exec(s.slice(i + 1, i + 11))?.[0];
-      if (digits === undefined) throw new Error(`bad \\${e} escape`);
-      value += String.fromCodePoint(parseInt(digits.replace(/[{}]/g, ''), 16));
-      i += digits.length;
+    if (Object.hasOwn(codeEscapes, e)) {
+      const digits = codeEscapes[e];
+      digits.lastIndex = i + 1;
+      const m = digits.exec(s);
+      const point = m === null ? NaN : parseInt(m[1] ?? m[0], 16);
+      if (!(point <= 0x10ffff)) throw new Error(`bad \\${e} escape`);
+      value += String.fromCodePoint(point);
+      i += m[0].length;
+    } else if (/[1-9]/.test(e) || (e === '0' && /[0-9]/.test(s[i + 1] ?? ''))) {
+      throw new Error(`unsupported escape \\${e}`);
     } else {
-      value += escapes[e] ?? e;
+      // `\0` is NUL; a backslash before a line end continues the line.
+      value += e === '0' ? '\0' : (escapes[e] ?? e);
       if (e === '\r' && s[i + 1] === '\n') i++;
     }
   }
