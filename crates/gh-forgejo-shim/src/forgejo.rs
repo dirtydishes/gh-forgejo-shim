@@ -597,7 +597,8 @@ impl ForgejoClient {
         let commits = self.request_json(
             Method::GET,
             format!(
-                "{}/commits?sha={base}&not={head}&limit=1&stat=false&verification=false&files=false",
+                "{}/commits?sha={base}&not={head}&limit=1&stat=false&verification=false\
+                 &files=false",
                 self.repo_api_base_url(repo)?
             ),
             None,

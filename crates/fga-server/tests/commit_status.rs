@@ -134,9 +134,10 @@ async fn commit_status_and_check_runs_answer_from_forgejo_statuses() {
 
 /// A REST caller may name a branch or give a full SHA, and the two Forgejo routes resolve names
 /// differently. `commits/{ref}/statuses` looks for a branch, then a tag, then a commit;
-/// `statuses/{sha}` resolves a name as git does, preferring a tag of the same name. So a name goes to the former, and a full SHA to the latter, which takes it as given even
-/// when a branch is named like it. Here each route answers the other's name with a different
-/// commit's failing statuses.
+/// `statuses/{sha}` resolves a name as git does, preferring a tag of the same name. So a name
+/// goes to the former, and a full SHA to the latter, which takes it as given even when a branch
+/// is named like it. Here each route answers the other's name with a different commit's failing
+/// statuses.
 #[tokio::test]
 async fn commit_status_and_check_runs_read_the_commit_a_branch_or_full_sha_names() {
     const SHA: &str = "abc0000000000000000000000000000000000000";

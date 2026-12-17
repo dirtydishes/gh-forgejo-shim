@@ -625,8 +625,10 @@ async fn non_admins_read_protection_from_the_branch_and_team_requests_parse() {
             .route(
                 "/api/v1/repos/e2e/oracle/branches/release/1",
                 get(move || async move {
-                    Json(json!({"name":"release/1","protected":protected,"effective_branch_protection_name":"",
-                        "required_approvals":u8::from(protected),"enable_status_check":false,"status_check_contexts":null}))
+                    Json(json!({"name":"release/1","protected":protected,
+                        "effective_branch_protection_name":"",
+                        "required_approvals":u8::from(protected),
+                        "enable_status_check":false,"status_check_contexts":null}))
                 }),
             )
             .route(
