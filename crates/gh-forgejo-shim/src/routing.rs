@@ -534,7 +534,16 @@ fn secret_takes_base_repo(words: &[String]) -> bool {
                 let Some((name, _)) = BOOLS.iter().find(|(_, flag)| *flag == Some(short)) else {
                     break;
                 };
-                set(name, attached.unwrap_or("true"));
+                // `-h` is no flag's shorthand in gh (its root `--help` has none), so pflag
+                // stops with help whatever value follows.
+                set(
+                    name,
+                    if short == 'h' {
+                        "true"
+                    } else {
+                        attached.unwrap_or("true")
+                    },
+                );
                 if attached.is_some() {
                     break;
                 }
@@ -1873,6 +1882,9 @@ mod tests {
             &["secret", "list", "-o", "acme"],
             &["secret", "set", "--help"],
             &["secret", "set", "K", "-h"],
+            // `-h` is no flag's shorthand in gh, so pflag prints help whatever its value.
+            &["secret", "set", "K", "-h=false"],
+            &["secret", "set", "K", "-uh=0"],
             // gh skips its check whenever the repo flag is given, even empty (`Changed("repo")`).
             &["-R", "x", "secret", "delete", "K"],
             &["secret", "set", "K", "--repo="],
