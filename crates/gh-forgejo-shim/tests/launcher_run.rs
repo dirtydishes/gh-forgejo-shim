@@ -2675,6 +2675,13 @@ fn a_forge_ssh_sends_elsewhere_refuses_an_ambiguous_secret_target() {
             assert_eq!(reported(&report, "GH_REPO"), "forge.test/o/r", "{args:?}");
         }
     }
+    // A gh alias reaches the same refusal: routing reads the expanded words.
+    fs::write(
+        forks.fixture.home.join(".config/gh/config.yml"),
+        "aliases:\n    ss: secret set\n",
+    )
+    .expect("alias");
+    forks.refused(&["ss", "DUMMY", "--body", "dummy-value"], &[], AMBIGUOUS);
     // One forge remote is no choice to make: the secret goes to its repository, as before.
     let single = RenamedFixture::new("ssh://git@forge.test:2222/o/r.git");
     single.fixture.user_hosts(FORGE_LOGIN);
