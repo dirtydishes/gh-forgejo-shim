@@ -900,9 +900,10 @@ impl Session {
         Ok(self.rule(owner, repo, branch).await?.flatten())
     }
 
-    /// The rule on `branch` as the caller can read it, `Some(None)` when the branch is unprotected.
-    /// `None` when the caller reads the branch's summary and the forge can't find the branch, or its
-    /// name can't go in a path: there is no rule to read, so whether one applies is unknown.
+    /// The rule on `branch` as the caller can read it, `Some(None)` when the branch is
+    /// unprotected. `None` when the caller reads the branch's summary and the forge can't find
+    /// the branch, or its name can't go in a path: there is no rule to read, so whether one
+    /// applies is unknown.
     pub async fn rule(
         &self,
         owner: &str,
