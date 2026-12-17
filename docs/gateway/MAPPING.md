@@ -66,8 +66,9 @@ Forgejo has commit statuses only. Reads return the state in the field **`status`
 The gateway reads `statuses/{sha}`, never `commits/{ref}/statuses`. Forgejo resolves the latter's
 `{ref}` as a branch, then a tag, then a commit (`routers/api/v1/utils/git.go` `ResolveRefOrSha`),
 so a branch pushed under a PR's head SHA would answer with another commit's statuses. The former
-takes a full commit ID as given and resolves anything else as git does, so REST callers can still
-name a branch.
+takes a full commit ID as given and resolves anything else as git does (`git cat-file`), so REST
+callers can still name a branch. Where a tag and a branch share that name, git, and so the gateway,
+takes the tag.
 
 - **Decision: Actions statuses become `CheckRun`; everything else becomes `StatusContext`.** gh, ChatGPT
   and Claude render CheckRuns with workflow and event information. Identify an Actions status by its
