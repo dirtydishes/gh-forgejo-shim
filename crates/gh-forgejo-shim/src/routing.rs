@@ -457,8 +457,9 @@ const AMBIGUOUS_SECRET_REPO: &str =
 /// neither `-R` nor `GH_REPO` names one (`RequireNoAmbiguityBaseRepoFunc` in
 /// `gh/pkg/cmd/secret/set/set.go`, and the same in `list` and `delete`). Not for an
 /// organization's secret (a non-empty `--org`), the user's (`--user`), or help. Any other word
-/// after `secret` counts, so an unclear call is refused rather than sent. `words` are read as pflag reads them, with every flag those commands
-/// take; a flag none of them takes makes gh fail before it reads or sends a secret.
+/// after `secret` counts, so an unclear call is refused rather than sent. `words` are read as
+/// pflag reads them, with every flag those commands take; a flag none of them takes makes gh fail
+/// before it reads or sends a secret.
 fn secret_takes_base_repo(invocation: &Invocation, words: &[String]) -> bool {
     // Flags that take a value, with their shorthands: those of `set`, `list` and `delete`, and
     // the group's `-R`.
