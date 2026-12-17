@@ -277,7 +277,7 @@ fn decide_invocation_route(
     if leads && runs_on_its_own(invocation) {
         return RouteDecision::delegate("a command gh runs on its own", None);
     }
-    let decision = route_by_target(invocation, config, env, cwd);
+    let decision = route_by_target(invocation, words, config, env, cwd);
     // Which host gh sends a call to depends on how it parses the call (a word the shim takes for
     // `-R` may be another flag's value: `gh release create v1 --notes -R github.com/o/r` creates
     // the release where the checkout points) and on the command (`gh gist create` ignores
@@ -342,6 +342,7 @@ fn forgejo_in_reach(
 
 fn route_by_target(
     invocation: &Invocation,
+    words: &[String],
     config: &DispatcherConfig,
     env: &HashMap<String, String>,
     cwd: Option<&Path>,
@@ -428,6 +429,11 @@ fn route_by_target(
     // `GH_REPO` is set (`gh/pkg/cmd/api/api.go` `fillPlaceholders`), so it gets one only then.
     let gh_repo = (invocation.command != "api" || uses_repo_placeholder(invocation))
         .then(|| format!("{}/{}/{}", repo.host, repo.owner, repo.name));
+    // gh reads any `GH_REPO` as the user's choice, so with this one a `gh secret` command would
+    // skip the refusal it gives when several remotes are candidates (#353).
+    if detection.candidates > 1 && secret_takes_base_repo(invocation, words) {
+        return RouteDecision::refuse(AMBIGUOUS_SECRET_REPO, Some(repo));
+    }
     RouteDecision {
         gh_repo,
         ..RouteDecision::forgejo(
@@ -439,6 +445,94 @@ fn route_by_target(
             Some(host),
         )
     }
+}
+
+/// gh's refusal when a `gh secret` command could reach several remotes' repositories
+/// (`gh/pkg/cmd/secret/shared/base_repo.go` `AmbiguousBaseRepoError`).
+const AMBIGUOUS_SECRET_REPO: &str =
+    "multiple remotes detected. please specify which repo to use by providing the -R, --repo argument";
+
+/// Whether gh's `secret set`, `secret list` or `secret delete` takes the base repository, as for
+/// a repository or environment secret, and so refuses when several remotes are candidates and
+/// neither `-R` nor `GH_REPO` names one (`RequireNoAmbiguityBaseRepoFunc` in
+/// `gh/pkg/cmd/secret/set/set.go`, and the same in `list` and `delete`). Not for an
+/// organization's secret (a non-empty `--org`), the user's (`--user`), or help. Any other word
+/// after `secret` counts, so an unclear call is refused rather than sent. `words` are read as pflag reads them, with every flag those commands
+/// take; a flag none of them takes makes gh fail before it reads or sends a secret.
+fn secret_takes_base_repo(invocation: &Invocation, words: &[String]) -> bool {
+    // Flags that take a value, with their shorthands: those of `set`, `list` and `delete`, and
+    // the group's `-R`.
+    const VALUED: &[(&str, Option<char>)] = &[
+        ("org", Some('o')),
+        ("env", Some('e')),
+        ("app", Some('a')),
+        ("visibility", Some('v')),
+        ("repos", Some('r')),
+        ("body", Some('b')),
+        ("env-file", Some('f')),
+        ("repo", Some('R')),
+        ("jq", Some('q')),
+        ("template", Some('t')),
+        ("json", None),
+    ];
+    const BOOLS: &[(&str, Option<char>)] = &[
+        ("user", Some('u')),
+        ("help", Some('h')),
+        ("no-repos-selected", None),
+        ("no-store", None),
+    ];
+    // pflag's `strconv.ParseBool`; a value it rejects fails the call, so it counts as unset.
+    let parse_bool = |value: &str| matches!(value, "1" | "t" | "T" | "TRUE" | "true" | "True");
+    if invocation.command != "secret" || invocation.positionals.is_empty() {
+        return false;
+    }
+    let (mut org, mut user, mut help) = (String::new(), false, false);
+    let mut set = |name: &str, value: &str| match name {
+        "org" => org = value.to_string(),
+        "user" => user = parse_bool(value),
+        "help" => help = parse_bool(value),
+        _ => {}
+    };
+    let mut rest = words.iter();
+    while let Some(word) = rest.next() {
+        if word == "--" {
+            break;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, attached) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            if VALUED.iter().any(|(flag, _)| *flag == name) {
+                let value = attached.or_else(|| rest.next().map(String::as_str));
+                set(name, value.unwrap_or_default());
+            } else if BOOLS.iter().any(|(flag, _)| *flag == name) {
+                set(name, attached.unwrap_or("true"));
+            }
+        } else if let Some(cluster) = word.strip_prefix('-').filter(|cluster| !cluster.is_empty()) {
+            // pflag reads `-uoacme` as `-u -o acme`, and `-u=false` as `--user=false`.
+            for (at, short) in cluster.char_indices() {
+                let after = &cluster[at + short.len_utf8()..];
+                let attached = after.strip_prefix('=');
+                if let Some((name, _)) = VALUED.iter().find(|(_, flag)| *flag == Some(short)) {
+                    let value = match attached {
+                        Some(value) => Some(value),
+                        None if !after.is_empty() => Some(after),
+                        None => rest.next().map(String::as_str),
+                    };
+                    set(name, value.unwrap_or_default());
+                    break;
+                }
+                let Some((name, _)) = BOOLS.iter().find(|(_, flag)| *flag == Some(short)) else {
+                    break;
+                };
+                set(name, attached.unwrap_or("true"));
+                if attached.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    !help && org.is_empty() && !user
 }
 
 /// Whether any argument or flag value holds one of the placeholders gh's `api` fills from the base
@@ -1719,6 +1813,54 @@ mod tests {
             &["api", "user"],
         ] {
             assert!(!uses(args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn secret_commands_take_the_base_repository_as_pflag_reads_their_flags() {
+        let takes = |args: &[&str]| {
+            let words = argv(args);
+            secret_takes_base_repo(&Invocation::parse(&words), &words)
+        };
+        for args in [
+            &["secret", "set", "K", "--body", "v"][..],
+            &["secret", "set", "K", "--env", "prod"],
+            &["secret", "set", "K", "--org="],
+            &["secret", "set", "K", "--org", ""],
+            &["secret", "set", "K", "--user=false"],
+            &["secret", "set", "K", "-u=0"],
+            &["secret", "set", "K", "--user=maybe"],
+            // A value flag takes the next word, whatever it starts with.
+            &["secret", "set", "K", "--body", "--org"],
+            &["secret", "set", "K", "-b", "-u"],
+            &["secret", "set", "K", "-bu"],
+            &["secret", "set", "K", "--body", "-h"],
+            &["secret", "set", "K", "-e", "-oacme"],
+            &["secret", "set", "K", "--", "--org", "acme"],
+            &["-R", "x", "secret", "delete", "K"],
+            &["secret", "remove", "K"],
+            &["secret", "list"],
+            &["secret", "--app", "actions", "set", "K"],
+        ] {
+            assert!(takes(args), "{args:?}");
+        }
+        for args in [
+            &["secret", "set", "K", "--org", "acme"][..],
+            &["secret", "set", "K", "--org=acme"],
+            &["secret", "set", "K", "-oacme"],
+            &["secret", "set", "K", "-o=acme"],
+            &["secret", "set", "K", "-uo", "acme"],
+            &["secret", "set", "K", "-u"],
+            &["secret", "set", "K", "--user"],
+            &["secret", "delete", "K", "--user=true"],
+            &["secret", "list", "-o", "acme"],
+            &["secret", "set", "--help"],
+            &["secret", "set", "K", "-h"],
+            // The group alone prints its help.
+            &["secret"],
+            &["pr", "list"],
+        ] {
+            assert!(!takes(args), "{args:?}");
         }
     }
 }
