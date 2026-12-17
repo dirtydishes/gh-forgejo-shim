@@ -320,6 +320,29 @@ impl PullRequest {
         ctx: &Context<'_>,
     ) -> async_graphql::Result<map::MergeStateStatus> {
         let session = ctx.data_unchecked::<Session>();
+        let mergeability = map::mergeable(&self.source);
+        // `merge_state` settles a PR that isn't open and mergeable from the PR alone, so the reads
+        // below would go unused.
+        if map::state(&self.source) != map::PullRequestState::Open
+            || mergeability != map::MergeableState::Mergeable
+        {
+            return Ok(map::merge_state(
+                &self.source,
+                mergeability,
+                &[],
+                None,
+                None,
+                false,
+            ));
+        }
+        // Forgejo takes only a full commit ID as given, looking anything else up as a branch or tag
+        // first. It also gives a deleted base branch an empty SHA until it closes the PR, while an
+        // admin's rule list still matches the branch's name.
+        if !forgejo::full_commit_id(&self.source.head.sha)
+            || !forgejo::full_commit_id(&self.source.base.sha)
+        {
+            return Ok(map::MergeStateStatus::Unknown);
+        }
         let checks = self.checks(ctx).await?;
         let protection = session
             .protection(&self.owner, &self.repo, &self.source.base.ref_name)
@@ -344,7 +367,7 @@ impl PullRequest {
         let decision = self.review_decision(ctx).await?;
         Ok(map::merge_state(
             &self.source,
-            map::mergeable(&self.source),
+            mergeability,
             &checks,
             protection.as_ref(),
             decision,

@@ -149,7 +149,7 @@ client ──https──▶ reverse proxy (git.example.com)
 | `mergeable` MERGEABLE/CONFLICTING/UNKNOWN | `mergeable` bool | false ⇒ CONFLICTING; closed ⇒ UNKNOWN |
 | `mergeStateStatus` | mergeable + check states + draft | CLEAN / DIRTY / BLOCKED / UNSTABLE / DRAFT / UNKNOWN (spec needed) |
 | `reviewDecision` | reviews + branch protection required approvals | APPROVED / CHANGES_REQUESTED / REVIEW_REQUIRED / null |
-| `statusCheckRollup.contexts` | `commits/{sha}/statuses` (+ Actions tasks for workflow and event) | Forgejo Actions reports commit statuses. Emit `CheckRun` when the status comes from Actions, else `StatusContext` (spec needed) |
+| `statusCheckRollup.contexts` | `statuses/{sha}` (+ Actions tasks for workflow and event) | Forgejo Actions reports commit statuses. Emit `CheckRun` when the status comes from Actions, else `StatusContext` (spec needed) |
 | `autoMergeRequest` | `merge_when_checks_succeed` scheduled merge | `GET pulls/{n}/merge` 204/404 semantics, to verify |
 | `PullRequestMerge(expectedHeadOid)` | `head_commit_id` | `--match-head-commit` |
 | auto-merge enable/disable | `merge_when_checks_succeed` / `DELETE pulls/{n}/merge` | |

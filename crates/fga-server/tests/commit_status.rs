@@ -39,7 +39,7 @@ async fn gateway() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
             get(|| async { Json(json!({"id":1,"login":"e2e","full_name":"","avatar_url":""})) }),
         )
         .route(
-            "/api/v1/repos/o/r/commits/abc/statuses",
+            "/api/v1/repos/o/r/statuses/abc",
             get(move |Query(_): Query<HashMap<String, String>>| {
                 let statuses = statuses.clone();
                 async move { Json(statuses) }

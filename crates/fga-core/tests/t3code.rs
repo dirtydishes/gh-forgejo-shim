@@ -92,7 +92,7 @@ fn forge(state: &'static str, missed: Arc<Mutex<Vec<String>>>) -> Router {
             get(|| async { Json(json!([{"ref":"refs/pull/1/head","object":{"sha":HEAD}}])) }),
         )
         .route(
-            &format!("/api/v1/repos/e2e/oracle/commits/{HEAD}/statuses"),
+            &format!("/api/v1/repos/e2e/oracle/statuses/{HEAD}"),
             get(move || async move {
                 Json(json!([
                     {"id":1,"context":"ci / test (pull_request)","status":state,
