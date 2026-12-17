@@ -596,11 +596,15 @@ async fn unpaged_endpoints_are_read_once_and_paging_is_bounded() {
 /// `/branch_protections` is admin-only, so others read the branch's summary of its rule, whose
 /// name Forgejo hides from non-admins (`services/convert/convert.go:88-99`). A token limited to
 /// some repositories gets 403 even when the repository reports admin rights. Team review
-/// requests arrive with a null user.
+/// requests arrive with a null user. The PR names full commit IDs and its visible gates pass, so
+/// with the branch unprotected it reads CLEAN, and its UNKNOWN comes from the partial rule alone.
 #[tokio::test]
 async fn non_admins_read_protection_from_the_branch_and_team_requests_parse() {
-    for admin in [false, true] {
+    const HEAD: &str = "abc0000000000000000000000000000000000000";
+    for (admin, protected) in [(false, true), (true, true), (false, false)] {
         let mut base = pr(1, "e2e", "s/pass");
+        base["head"]["sha"] = json!(HEAD);
+        base["base"]["sha"] = json!("def0000000000000000000000000000000000000");
         base["base"]["ref"] = json!("release/1");
         base["base"]["label"] = json!("release/1");
         base["mergeable"] = json!(true);
@@ -620,9 +624,9 @@ async fn non_admins_read_protection_from_the_branch_and_team_requests_parse() {
             )
             .route(
                 "/api/v1/repos/e2e/oracle/branches/release/1",
-                get(|| async {
-                    Json(json!({"name":"release/1","protected":true,"effective_branch_protection_name":"",
-                        "required_approvals":1,"enable_status_check":false,"status_check_contexts":null}))
+                get(move || async move {
+                    Json(json!({"name":"release/1","protected":protected,"effective_branch_protection_name":"",
+                        "required_approvals":u8::from(protected),"enable_status_check":false,"status_check_contexts":null}))
                 }),
             )
             .route(
@@ -639,7 +643,7 @@ async fn non_admins_read_protection_from_the_branch_and_team_requests_parse() {
                 }),
             )
             .route(
-                "/api/v1/repos/e2e/oracle/statuses/abc",
+                &format!("/api/v1/repos/e2e/oracle/statuses/{HEAD}"),
                 get(|| async { Json(json!([])) }),
             )
             .route(
@@ -682,12 +686,19 @@ async fn non_admins_read_protection_from_the_branch_and_team_requests_parse() {
         assert!(response.errors.is_empty(), "{:?}", response.errors);
         // The visible gates pass, but hidden flags may still block, so neither the review decision
         // nor the merge state is known.
-        assert_eq!(
-            response.data.into_json().unwrap()["repository"]["pullRequest"],
+        let expected = if protected {
             json!({"reviewDecision":null,"mergeStateStatus":"UNKNOWN",
                 "baseRef":{"branchProtectionRule":{"requiredApprovingReviewCount":1}},
-                "reviews":{"totalCount":1},"latestReviews":{"totalCount":1}}),
-            "admin: {admin}"
+                "reviews":{"totalCount":1},"latestReviews":{"totalCount":1}})
+        } else {
+            json!({"reviewDecision":null,"mergeStateStatus":"CLEAN",
+                "baseRef":{"branchProtectionRule":null},
+                "reviews":{"totalCount":1},"latestReviews":{"totalCount":1}})
+        };
+        assert_eq!(
+            response.data.into_json().unwrap()["repository"]["pullRequest"],
+            expected,
+            "admin: {admin}, protected: {protected}"
         );
         server.abort();
     }
