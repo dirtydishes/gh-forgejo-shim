@@ -216,8 +216,13 @@ class RateLimitCost(unittest.TestCase):
         )
 
     def test_readable_bundle_with_the_replacement(self):
+        for cost in (READABLE_COST, READABLE_COST.replace("'", '"')):
+            with self.subTest(cost=cost):
+                self.assertReadableCosted(cost)
+
+    def assertReadableCosted(self, cost):
         code, output, documents = extract(
-            READABLE_COST
+            cost
             + 'query$1("Named", {\n  document: "query Named($a:[Int!]){b}"\n});'
             + 'mutation("Change", {\n  document: "mutation Change($a:Int){b}"\n});'
         )
