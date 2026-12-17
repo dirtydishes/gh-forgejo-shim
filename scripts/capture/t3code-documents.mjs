@@ -1,4 +1,5 @@
-// Writes every GraphQL document a T3 Code build defines, one file per operation, as T3 Code sends it.
+// Writes every GraphQL document a T3 Code build defines, one file per operation, as T3 Code
+// sends it.
 //
 // Usage: node scripts/capture/t3code-documents.mjs <server bundle .mjs> <output dir> [prefixes]
 //
@@ -7,9 +8,10 @@
 // `PullRequestCore`. A build that ships as a single `t3` executable (`t3 serve`) carries the same
 // bundle minified inside it: pass the executable. Operations built with effect/graphql keep their
 // document as a template; this joins it the way effect's `render` does. Where the bundle adds
-// `rateLimit{cost}` to each query as it sends it, the written queries carry it too. With `prefixes` (comma-separated, such as `_0_,_1_`),
-// it renders each document as an alias batch, as `GraphQLResolver.aliased` sends one, with one
-// slice per prefix. The script reads the bundle as text and runs none of it.
+// `rateLimit{cost}` to each query as it sends it, the written queries carry it too. With
+// `prefixes` (comma-separated, such as `_0_,_1_`), it renders each document as an alias batch, as
+// `GraphQLResolver.aliased` sends one, with one slice per prefix. The script reads the bundle as
+// text and runs none of it.
 import fs from 'node:fs';
 
 const [bundle, out, prefixList] = process.argv.slice(2);
@@ -63,8 +65,8 @@ function literalEnd(s, start) {
   }
   throw new Error('unbalanced template');
 }
-// Reads the JavaScript string that opens at `start`, decoding its escapes, and returns its value and
-// the index after its closing quote. Throws, rather than reading past the end, on a string that
+// Reads the JavaScript string that opens at `start`, decoding its escapes, and returns its value
+// and the index after its closing quote. Throws, rather than reading past the end, on a string that
 // never closes. None of these strings interpolates.
 const escapes = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', 0: '\0', '\n': '', '\r': '' };
 function readString(s, start) {
@@ -147,7 +149,8 @@ if (operations.length === 0) {
     operations.push({ kind, name: f.name, at: f.at });
   }
 }
-// T3 Code's GitHubGraphQlAuth: `query.replace(/^query \w+(?:\([^{}]*\))?\{/, '$&rateLimit{cost} ')`.
+// T3 Code's GitHubGraphQlAuth, which leaves mutations as they are:
+// `query.replace(/^query \w+(?:\([^{}]*\))?\{/, '$&rateLimit{cost} ')`.
 const costed = src.includes('`$&rateLimit{cost} `') || src.includes("'$&rateLimit{cost} '");
 const send = (kind, document) =>
   kind === 'query' && costed ? document.replace(/^query \w+(?:\([^{}]*\))?\{/, '$&rateLimit{cost} ') : document;
