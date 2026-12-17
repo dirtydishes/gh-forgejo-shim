@@ -2,7 +2,7 @@
 //! combined status, check runs, and workflow runs by head SHA.
 use axum::{
     Json, Router,
-    extract::{Query, RawQuery},
+    extract::{Path, Query, RawQuery},
     routing::get,
 };
 use fga_core::{forgejo::Forgejo, map::WipPrefixes};
@@ -130,6 +130,51 @@ async fn commit_status_and_check_runs_answer_from_forgejo_statuses() {
             "https://forge.test/o/r/actions/runs/5/jobs/0"
         ])
     );
+}
+
+/// A REST caller may name a branch as well as a full SHA. The gateway sends either to
+/// `statuses/{sha}` as given: Forgejo takes a full SHA as it stands and resolves a name as git does.
+#[tokio::test]
+async fn commit_status_passes_a_branch_name_or_full_sha_through_unchanged() {
+    const SHA: &str = "abc0000000000000000000000000000000000000";
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let upstream = Router::new()
+        .route(
+            "/api/v1/user",
+            get(|| async { Json(json!({"id":1,"login":"e2e","full_name":"","avatar_url":""})) }),
+        )
+        .route(
+            "/api/v1/repos/o/r/statuses/{sha}",
+            get(move |Path(sha): Path<String>| {
+                record.lock().unwrap().push(sha);
+                async { Json(json!([])) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let host = Host::new(
+        "https://forge.test".parse().unwrap(),
+        Forgejo::new(upstream_url.parse().unwrap()).unwrap(),
+        WipPrefixes::default(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(vec![host], "3.19.0".into()).unwrap();
+    tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
+    for name in ["main", SHA] {
+        let (code, body) =
+            get_json(addr, &format!("/api/v3/repos/o/r/commits/{name}/status")).await;
+        assert_eq!(code, 200, "{name}: {body}");
+        let (code, body) = get_json(
+            addr,
+            &format!("/api/v3/repos/o/r/commits/{name}/check-runs"),
+        )
+        .await;
+        assert_eq!(code, 200, "{name}: {body}");
+    }
+    assert_eq!(*seen.lock().unwrap(), ["main", "main", SHA, SHA]);
 }
 
 /// Claude desktop repeats `per_page`; GitHub takes the last value instead of refusing the query.
