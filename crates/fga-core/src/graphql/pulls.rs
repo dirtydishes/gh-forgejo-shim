@@ -343,6 +343,11 @@ impl PullRequest {
         {
             return Ok(map::MergeStateStatus::Unknown);
         }
+        // Forgejo also still lists a PR whose head branch was deleted, with the saved commit as
+        // its head, and refuses to merge it. An AGit PR has no head branch to check either.
+        if !self.source.head.exists() {
+            return Ok(map::MergeStateStatus::Unknown);
+        }
         let checks = self.checks(ctx).await?;
         // A base branch the reader can't find, or can't name in a path, has no rule to read, so
         // it reads UNKNOWN rather than unprotected.
@@ -356,9 +361,9 @@ impl PullRequest {
         let behind = match &protection {
             Some(p) if p.block_on_outdated_branch => {
                 let (head, base) = (&self.source.head, &self.source.base);
-                // A deleted head has no branch to update. A head from another repository still
-                // reads UNKNOWN, as it did when this check compared branch names.
-                if !head.exists() || !head.lives_in(&self.owner, &self.repo) {
+                // A head from another repository still reads UNKNOWN, as it did when this check
+                // compared branch names.
+                if !head.lives_in(&self.owner, &self.repo) {
                     return Ok(map::MergeStateStatus::Unknown);
                 }
                 // By the SHAs whose checks were read, so a branch moved since, or a ref named
