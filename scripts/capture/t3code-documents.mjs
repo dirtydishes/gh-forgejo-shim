@@ -116,8 +116,10 @@ function parseTemplate(text) {
   return JSON.parse(json);
 }
 
-// An unminified bundle calls `query$1("Name", {document: …})` and `mutation(…)`; a minified one
-// renames both, so the callee that defines `PullRequestCore` marks the queries there.
+// An unminified bundle calls `query$1("Name", {document: …})` and `mutation(…)`. A minified one
+// renames both functions, so the one that defines `PullRequestCore` marks the queries and the one
+// that defines `MergePullRequest` the mutations. An operation any other function defines could be
+// either, or render another way, so the script refuses it rather than guess.
 const readable = /(?:query\$\d*|mutation)\("([A-Za-z]+)", \{\s*document: (["{])/g;
 const minified = /\(`([A-Za-z]+)`,\{document:([`{])/g;
 const operations = [];
@@ -130,19 +132,35 @@ if (operations.length === 0) {
     const callee = /[\w$]+$/.exec(src.slice(Math.max(0, m.index - 64), m.index))?.[0];
     found.push({ callee, name: m[1], at: m.index + m[0].length - 1 });
   }
-  const query = found.find((f) => f.name === 'PullRequestCore')?.callee;
+  const definer = (name) => {
+    const callees = new Set(found.filter((f) => f.name === name).map((f) => f.callee));
+    if (callees.size > 1 || callees.has(undefined)) throw new Error(`can't tell which function defines ${name}`);
+    return [...callees][0];
+  };
+  const query = definer('PullRequestCore');
+  const mutation = definer('MergePullRequest');
   if (query === undefined) throw new Error('no PullRequestCore in the bundle');
-  for (const f of found) operations.push({ kind: f.callee === query ? 'query' : 'mutation', name: f.name, at: f.at });
+  if (query === mutation) throw new Error(`${query} defines both PullRequestCore and MergePullRequest`);
+  for (const f of found) {
+    const kind = f.callee === query ? 'query' : mutation !== undefined && f.callee === mutation ? 'mutation' : null;
+    if (kind === null) throw new Error(`can't tell whether ${f.name} is a query or a mutation: ${f.callee} defines it`);
+    operations.push({ kind, name: f.name, at: f.at });
+  }
 }
 // T3 Code's GitHubGraphQlAuth: `query.replace(/^query \w+(?:\([^{}]*\))?\{/, '$&rateLimit{cost} ')`.
 const costed = src.includes('`$&rateLimit{cost} `') || src.includes("'$&rateLimit{cost} '");
 const send = (kind, document) =>
   kind === 'query' && costed ? document.replace(/^query \w+(?:\([^{}]*\))?\{/, '$&rateLimit{cost} ') : document;
-let count = 0;
-for (const { kind, name, at } of operations) {
-  const document =
-    src[at] === '{' ? render(kind, name, parseTemplate(src.slice(at, literalEnd(src, at)))) : readString(src, at).value;
+// Reads every document before writing any, so a refusal leaves no partial set behind.
+const documents = operations.map(({ kind, name, at }) => {
+  if (src[at] === '{') return { kind, name, document: render(kind, name, parseTemplate(src.slice(at, literalEnd(src, at)))) };
+  const document = readString(src, at).value;
+  if (!new RegExp(`^${kind} ${name}(?![\\w$])`).test(document)) {
+    throw new Error(`${name} is defined as a ${kind}, but its document isn't a ${kind} named ${name}`);
+  }
+  return { kind, name, document };
+});
+for (const { kind, name, document } of documents) {
   fs.writeFileSync(`${out}/${kind}-${name}.graphql`, `${send(kind, document)}\n`);
-  count++;
 }
-console.log(`${count} documents${costed ? ', queries with rateLimit{cost}' : ''}`);
+console.log(`${documents.length} documents${costed ? ', queries with rateLimit{cost}' : ''}`);
