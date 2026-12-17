@@ -155,7 +155,9 @@ merged → `UNKNOWN`):
 1. `mergeable == UNKNOWN` → `UNKNOWN`.
 2. `mergeable == CONFLICTING` → `DIRTY`.
 2a. The head or base SHA isn't a full commit ID → `UNKNOWN`. Forgejo looks anything shorter up as
-   a name, and gives a deleted base branch an empty SHA until it closes the PR.
+   a name, and gives a deleted base branch an empty SHA until it closes the PR. So is a head branch
+   that's gone, before any check is read: Forgejo still lists the PR, with the saved commit as its
+   head, but refuses to merge it.
 3. ~~`isDraft` → `DRAFT`~~. **Removed in v1:** the GitHub twin reports `CLEAN` for a clean draft
    (`fixtures/oracle/probe-4.stdout`). Drafts follow the remaining steps, and because their `mergeable`
    is UNKNOWN (§2) they resolve to `UNKNOWN` at step 1.
@@ -166,8 +168,8 @@ merged → `UNKNOWN`):
    and 17). One listed commit means the head lacks a base commit: `BEHIND`. An empty list proves the
    head holds the base. git reads a full commit ID as that commit even where a branch or tag shares
    its name, so neither a ref named like a SHA nor a branch that moved can change the answer. A
-   base commit Forgejo can't find answers 404 and reads `UNKNOWN`, as does a head branch that's
-   gone or in a fork. Forgejo keeps a same-repository head under the PR's own ref, so it stays
+   base commit Forgejo can't find answers 404 and reads `UNKNOWN`, as does a head from a fork.
+   Forgejo keeps a same-repository head under the PR's own ref, so it stays
    readable.
    - **Limit:** the answer is about the base and head commits Forgejo reported with the PR, which
      the checks were also read for. A base branch that moves on afterwards isn't seen until the PR

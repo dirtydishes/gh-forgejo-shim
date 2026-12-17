@@ -50,6 +50,8 @@ struct Forge {
     admin: bool,
     /// The owner of the head's repository: `e2e` unless the PR comes from a fork.
     head_owner: &'static str,
+    /// The head's `ref`: `feature`, or the PR's own ref once the head branch is deleted.
+    head_ref: &'static str,
     base_ref: &'static str,
     base_sha: &'static str,
     /// The head's own statuses, read by SHA.
@@ -75,6 +77,7 @@ impl Default for Forge {
         Self {
             admin: true,
             head_owner: "e2e",
+            head_ref: "feature",
             base_ref: "main",
             base_sha: BASE,
             statuses: status("success"),
@@ -114,7 +117,7 @@ impl Forge {
             .into_response(),
             "/pulls/1" => Json(json!({"number":1,"title":"t","state":"open","merged":false,
                 "draft":false,"mergeable":true,"html_url":"https://forge.test/e2e/oracle/pulls/1",
-                "head":{"label":"feature","ref":"feature","sha":HEAD,"repo":head_repo},
+                "head":{"label":"feature","ref":self.head_ref,"sha":HEAD,"repo":head_repo},
                 "base":{"label":self.base_ref,"ref":self.base_ref,"sha":self.base_sha,"repo":repo},
                 "user":user(),"merged_at":null}))
             .into_response(),
@@ -315,4 +318,22 @@ async fn a_deleted_base_branch_reads_unknown_for_an_admin() {
         ..Forge::default()
     };
     assert_eq!(merge_state(deleted).await.0, "UNKNOWN");
+}
+
+/// Forgejo still lists a PR whose head branch was deleted, with the saved commit as its head and
+/// the PR's own ref in place of the branch, but refuses to merge it. That holds with or without a
+/// rule, so the state is UNKNOWN before any check is read.
+#[tokio::test]
+async fn a_deleted_head_branch_reads_unknown_before_any_check() {
+    let (state, seen) = merge_state(Forge {
+        admin: false,
+        head_ref: "refs/pull/1/head",
+        ..Forge::default()
+    })
+    .await;
+    assert_eq!(state, "UNKNOWN");
+    assert!(
+        !seen.iter().any(|path| path.contains("statuses")),
+        "{seen:?}"
+    );
 }
