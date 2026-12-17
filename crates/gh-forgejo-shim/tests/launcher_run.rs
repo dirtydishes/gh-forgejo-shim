@@ -2628,6 +2628,29 @@ fn a_forge_ssh_sends_elsewhere_refuses_an_ambiguous_secret_target() {
                 "-f",
                 "dummy.env",
             ],
+            // Valued flags of `secret` before the command word, which the wrapper's own parse
+            // doesn't know (deepseek-r1#1).
+            &[
+                "--env",
+                "prod",
+                "secret",
+                "set",
+                "DUMMY",
+                "--body",
+                "dummy-value",
+            ],
+            &["--env", "prod", "secret", "list"],
+            &["--env", "prod", "secret", "delete", "DUMMY"],
+            &["--env-file", "nope.env", "secret", "set"],
+            &[
+                "--repos",
+                "other/repo",
+                "secret",
+                "set",
+                "DUMMY",
+                "--body",
+                "dummy-value",
+            ],
         ] {
             renamed.refused(args, &[], AMBIGUOUS);
         }
