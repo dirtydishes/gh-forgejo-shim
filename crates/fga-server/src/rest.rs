@@ -285,7 +285,7 @@ pub async fn commit_status(
     Path((owner, repo, sha)): Path<(String, String, String)>,
 ) -> Response {
     let result = async {
-        let statuses = session.statuses(&owner, &repo, &sha).await?;
+        let statuses = session.ref_statuses(&owner, &repo, &sha).await?;
         let checks = map::checks(&statuses, &owner, &repo, &host.public_url);
         Ok(Json(map::combined_status(&checks, &sha)).into_response())
     }
@@ -300,7 +300,7 @@ pub async fn check_runs(
     Path((owner, repo, sha)): Path<(String, String, String)>,
 ) -> Response {
     let result = async {
-        let statuses = session.statuses(&owner, &repo, &sha).await?;
+        let statuses = session.ref_statuses(&owner, &repo, &sha).await?;
         let checks = map::checks(&statuses, &owner, &repo, &host.public_url);
         Ok(Json(map::check_runs(&checks, &sha)).into_response())
     }

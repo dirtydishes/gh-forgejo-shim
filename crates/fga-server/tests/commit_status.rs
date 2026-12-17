@@ -39,7 +39,7 @@ async fn gateway() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
             get(|| async { Json(json!({"id":1,"login":"e2e","full_name":"","avatar_url":""})) }),
         )
         .route(
-            "/api/v1/repos/o/r/statuses/abc",
+            "/api/v1/repos/o/r/commits/abc/statuses",
             get(move |Query(_): Query<HashMap<String, String>>| {
                 let statuses = statuses.clone();
                 async move { Json(statuses) }
@@ -132,23 +132,51 @@ async fn commit_status_and_check_runs_answer_from_forgejo_statuses() {
     );
 }
 
-/// A REST caller may name a branch as well as a full SHA. The gateway sends either to
-/// `statuses/{sha}` as given: Forgejo takes a full SHA as it stands and resolves a name as git does.
+/// A REST caller may name a branch or give a full SHA, and the two Forgejo routes resolve names
+/// differently. `commits/{ref}/statuses` looks for a branch, then a tag, then a commit;
+/// `statuses/{sha}` resolves a name as git does, preferring a tag of the same name. So a name goes to the former, and a full SHA to the latter, which takes it as given even
+/// when a branch is named like it. Here each route answers the other's name with a different
+/// commit's failing statuses.
 #[tokio::test]
-async fn commit_status_passes_a_branch_name_or_full_sha_through_unchanged() {
+async fn commit_status_and_check_runs_read_the_commit_a_branch_or_full_sha_names() {
     const SHA: &str = "abc0000000000000000000000000000000000000";
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let record = seen.clone();
+    let status = |id: i64, context: &str, state: &str, target: &str| {
+        json!({"id":id,"context":context,"status":state,"target_url":target,"description":"",
+            "created_at":"2026-11-02T00:00:00Z","updated_at":"2026-11-02T00:00:05Z"})
+    };
+    let statuses = move |state: &str| {
+        json!([
+            status(1, "ci / check (push)", state, "/o/r/actions/runs/5/jobs/0"),
+            status(2, "lint", state, "https://ci.example/7"),
+        ])
+    };
+    let (right, wrong) = (statuses("success"), statuses("failure"));
+    let (by_ref_right, by_ref_wrong) = (right.clone(), wrong.clone());
     let upstream = Router::new()
         .route(
             "/api/v1/user",
             get(|| async { Json(json!({"id":1,"login":"e2e","full_name":"","avatar_url":""})) }),
         )
+        // The branch `main` and the commit `SHA` pass. A tag also named `main`, and a branch
+        // named like `SHA`, point at a commit that fails.
+        .route(
+            "/api/v1/repos/o/r/commits/{reference}/statuses",
+            get(move |Path(reference): Path<String>| {
+                let answer = if reference == "main" {
+                    &by_ref_right
+                } else {
+                    &by_ref_wrong
+                };
+                let answer = answer.clone();
+                async move { Json(answer) }
+            }),
+        )
         .route(
             "/api/v1/repos/o/r/statuses/{sha}",
             get(move |Path(sha): Path<String>| {
-                record.lock().unwrap().push(sha);
-                async { Json(json!([])) }
+                let answer = if sha == SHA { &right } else { &wrong };
+                let answer = answer.clone();
+                async move { Json(answer) }
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -164,17 +192,26 @@ async fn commit_status_passes_a_branch_name_or_full_sha_through_unchanged() {
     let state = AppState::new(vec![host], "3.19.0".into()).unwrap();
     tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
     for name in ["main", SHA] {
-        let (code, body) =
+        let (code, combined) =
             get_json(addr, &format!("/api/v3/repos/o/r/commits/{name}/status")).await;
-        assert_eq!(code, 200, "{name}: {body}");
-        let (code, body) = get_json(
+        assert_eq!(code, 200, "{name}: {combined}");
+        assert_eq!(combined["state"], "success", "{name}: {combined}");
+        assert_eq!(
+            combined["statuses"][0]["context"], "lint",
+            "{name}: {combined}"
+        );
+        let (code, runs) = get_json(
             addr,
             &format!("/api/v3/repos/o/r/commits/{name}/check-runs"),
         )
         .await;
-        assert_eq!(code, 200, "{name}: {body}");
+        assert_eq!(code, 200, "{name}: {runs}");
+        assert_eq!(runs["total_count"], 1, "{name}: {runs}");
+        assert_eq!(
+            runs["check_runs"][0]["conclusion"], "success",
+            "{name}: {runs}"
+        );
     }
-    assert_eq!(*seen.lock().unwrap(), ["main", "main", SHA, SHA]);
 }
 
 /// Claude desktop repeats `per_page`; GitHub takes the last value instead of refusing the query.
