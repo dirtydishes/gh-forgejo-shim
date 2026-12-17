@@ -344,10 +344,15 @@ impl PullRequest {
             return Ok(map::MergeStateStatus::Unknown);
         }
         let checks = self.checks(ctx).await?;
-        let protection = session
-            .protection(&self.owner, &self.repo, &self.source.base.ref_name)
+        // A base branch the reader can't find, or can't name in a path, has no rule to read, so
+        // it reads UNKNOWN rather than unprotected.
+        let Some(protection) = session
+            .rule(&self.owner, &self.repo, &self.source.base.ref_name)
             .await
-            .map_err(error)?;
+            .map_err(error)?
+        else {
+            return Ok(map::MergeStateStatus::Unknown);
+        };
         let behind = match &protection {
             Some(p) if p.block_on_outdated_branch => {
                 let (head, base) = (&self.source.head, &self.source.base);

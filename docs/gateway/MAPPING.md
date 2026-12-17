@@ -133,7 +133,9 @@ GitHub behavior, which is undocumented. When protection applies, follow Forgejo'
 Forgejo serves the full protection rules only to repo admins. Everyone else gets the branch's summary
 of its effective rule: status-check settings and `required_approvals`, but not the rejection,
 stale-approval, review-request or outdated-branch flags. With that partial rule, `reviewDecision` is
-null and `mergeStateStatus` is `UNKNOWN` (§5) wherever the visible gates pass.
+null and `mergeStateStatus` is `UNKNOWN` (§5) wherever the visible gates pass. A base branch the
+summary route can't find, or whose name can't go in an API path, has no rule to read, so
+`mergeStateStatus` is `UNKNOWN` there too, not unprotected.
 
 `latestReviews` is the latest non-pending review per user, in GitHub's `PullRequestReview` shape:
 `state` maps APPROVED → APPROVED, REQUEST_CHANGES → CHANGES_REQUESTED, COMMENT → COMMENTED, and dismissed

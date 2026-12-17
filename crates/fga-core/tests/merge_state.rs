@@ -251,6 +251,37 @@ async fn a_head_from_a_fork_reads_unknown_under_an_outdated_branch_rule() {
     assert_eq!(merge_state(fork).await.0, "UNKNOWN");
 }
 
+/// A reader learns the rule from the base branch's summary; with no branch there is no rule to
+/// read, so whether one applies is unknown.
+#[tokio::test]
+async fn a_base_branch_the_forge_cant_find_reads_unknown() {
+    let missing = Forge {
+        admin: false,
+        summary: None,
+        ..Forge::default()
+    };
+    assert_eq!(merge_state(missing).await.0, "UNKNOWN");
+}
+
+/// A name that could climb out of the API path is never sent, so its branch can't be read.
+#[tokio::test]
+async fn a_base_branch_name_that_cant_go_in_a_path_reads_unknown() {
+    for admin in [false, true] {
+        let (state, seen) = merge_state(Forge {
+            admin,
+            base_ref: "a%2Fb",
+            rules: json!([{"rule_name":"*","block_on_outdated_branch":true}]),
+            ..Forge::default()
+        })
+        .await;
+        assert_eq!(state, "UNKNOWN", "admin: {admin}");
+        assert!(
+            !seen.iter().any(|path| path.contains("a%2")),
+            "admin {admin}: {seen:?}"
+        );
+    }
+}
+
 /// Forgejo reports a deleted base branch with an empty SHA until it closes the PR; an admin's
 /// rule list still matches the name.
 #[tokio::test]
