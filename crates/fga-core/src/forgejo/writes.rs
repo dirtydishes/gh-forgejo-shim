@@ -131,15 +131,23 @@ pub struct OpenedPull {
     pub maintainer_edit_refused: bool,
 }
 
-/// Whether `pull`'s head lives in another repository than `owner/repo`.
-fn from_fork(pull: &PullRequest, owner: &str, repo: &str) -> bool {
-    pull.head.repo.as_ref().is_some_and(|head| {
-        !head.owner.login.eq_ignore_ascii_case(owner)
-            || head
-                .name
-                .as_ref()
-                .is_some_and(|name| !name.eq_ignore_ascii_case(repo))
-    })
+/// Only a contribution from a fork can grant edits. When the base itself is a fork,
+/// the head might be its upstream repository. Without parent metadata we cannot rule
+/// that out, so leave the branch permissions alone.
+fn from_fork(pull: &PullRequest, base: &Repository) -> bool {
+    let Some(head) = &pull.head.repo else {
+        return false;
+    };
+    if head.owner.login.eq_ignore_ascii_case(&base.owner.login) {
+        return false;
+    }
+    match &base.parent {
+        Some(parent) => {
+            head.owner.id != parent.owner.id
+                && !head.owner.login.eq_ignore_ascii_case(&parent.owner.login)
+        }
+        None => !base.fork,
+    }
 }
 
 #[derive(Serialize)]
@@ -261,12 +269,13 @@ impl Session {
         &self,
         owner: &str,
         repo: &str,
+        base: &Repository,
         input: CreatePull<'_>,
         maintainer_can_modify: bool,
     ) -> Result<OpenedPull, WriteError> {
         let mut pull = self.create_pull(owner, repo, input).await?;
         let mut maintainer_edit_refused = false;
-        if maintainer_can_modify && from_fork(&pull, owner, repo) {
+        if maintainer_can_modify && from_fork(&pull, base) {
             let edit = EditPull {
                 allow_maintainer_edit: Some(true),
                 ..Default::default()

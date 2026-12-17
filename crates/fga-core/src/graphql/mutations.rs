@@ -215,7 +215,7 @@ impl Mutation {
         ctx: &Context<'_>,
         input: CreatePullRequestInput,
     ) -> async_graphql::Result<Option<CreatePullRequestPayload>> {
-        let (id, _) = named_repository(ctx, &input.repository_id).await?;
+        let (id, repository) = named_repository(ctx, &input.repository_id).await?;
         let session = ctx.data_unchecked::<Session>();
         let title = restore_media(ctx, session, &input.title)?;
         let title = if input.draft.unwrap_or(false) {
@@ -228,6 +228,7 @@ impl Mutation {
             .open_pull(
                 &id.owner,
                 &id.repository,
+                &repository,
                 forgejo::CreatePull {
                     base: &input.base_ref_name,
                     head: &input.head_ref_name,

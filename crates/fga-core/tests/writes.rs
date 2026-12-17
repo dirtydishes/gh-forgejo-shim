@@ -973,3 +973,47 @@ async fn merge_waits_out_a_slow_mergeability_check() {
     task.abort();
     assert!(response.errors.is_empty(), "{:?}", response.errors);
 }
+
+#[tokio::test]
+async fn creating_from_upstream_never_grants_edits_to_the_base_fork() {
+    for visible in [true, false] {
+        let app = Router::new()
+            .route("/api/v1/user", get(|| async { Json(user()) }))
+            .route(
+                "/api/v1/repos/o/r",
+                get(move || async move {
+                    let mut base = repo();
+                    base["fork"] = json!(true);
+                    if visible {
+                        let mut parent = repo();
+                        parent["id"] = json!(2);
+                        parent["owner"]["login"] = json!("up");
+                        parent["owner"]["id"] = json!(2);
+                        parent["full_name"] = json!("up/r");
+                        base["parent"] = parent;
+                    }
+                    Json(base)
+                }),
+            )
+            .route(
+                "/api/v1/repos/o/r/pulls",
+                axum::routing::post(|| async {
+                    let mut created = pull();
+                    created["head"]["repo"] =
+                        json!({"name":"r","owner":{"id":2,"login":"up","avatar_url":""}});
+                    (StatusCode::CREATED, Json(created))
+                }),
+            );
+        // No PATCH route. An attempted edit would add a GraphQL error.
+        let query = format!(
+            r#"mutation {{createPullRequest(input:{{repositoryId:"{}", baseRefName:"main", headRefName:"up:head", title:"T"}}){{pullRequest{{maintainerCanModify}}}}}}"#,
+            node_id("Repository", "o/r", 1)
+        );
+        let response = execute(app, query).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert_eq!(
+            response.data.into_json().unwrap()["createPullRequest"]["pullRequest"]["maintainerCanModify"],
+            false
+        );
+    }
+}

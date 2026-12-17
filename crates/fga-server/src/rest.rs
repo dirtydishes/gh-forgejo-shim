@@ -516,6 +516,7 @@ pub async fn create_pull(
         .open_pull(
             &owner,
             &name,
+            &repository,
             CreatePull {
                 base: &base,
                 head: &head,

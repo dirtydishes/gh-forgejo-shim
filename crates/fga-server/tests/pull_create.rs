@@ -107,6 +107,7 @@ async fn start(prefixes: WipPrefixes, media: bool) -> (String, Arc<Mutex<Recorde
                 let mut parent = repository("original", false);
                 parent["id"] = json!(3);
                 parent["owner"] = user("up");
+                parent["owner"]["id"] = json!(3);
                 parent["full_name"] = json!("up/original");
                 base["fork"] = json!(true);
                 base["parent"] = parent;
@@ -707,6 +708,7 @@ async fn a_fork_accepts_its_parent_as_head_only_for_the_right_repository() {
     let writes = recorded.lock().unwrap();
     assert_eq!(writes.creates.len(), 1);
     assert_eq!(writes.creates[0]["head"], "up:feature");
+    assert!(writes.edits.is_empty());
 }
 
 #[tokio::test]
@@ -715,4 +717,5 @@ async fn t3_can_open_a_pull_from_upstream_without_a_repository_hint() {
     let reply = create(&gateway, "r", t3_request("up:feature")).await;
     assert_eq!(reply.status, 201);
     assert_eq!(recorded.lock().unwrap().creates.len(), 1);
+    assert!(recorded.lock().unwrap().edits.is_empty());
 }
