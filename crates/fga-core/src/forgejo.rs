@@ -769,8 +769,8 @@ impl Session {
     /// Every status on commit `sha`. Forgejo takes a full commit ID here as given, where
     /// `commits/{ref}/statuses` would first look for a branch or tag of that name
     /// (`routers/api/v1/repo/status.go`, `routers/api/v1/utils/git.go`), so a branch pushed under a
-    /// PR's head SHA can't stand in its statuses. Anything else, such as a branch name a REST
-    /// caller sends, Forgejo still resolves as git would.
+    /// PR's head SHA can't stand in its statuses. Forgejo resolves anything shorter as git does,
+    /// preferring a tag to a branch of the same name; [`Self::ref_statuses`] reads a name.
     pub async fn statuses(
         &self,
         owner: &str,
@@ -779,6 +779,27 @@ impl Session {
     ) -> Result<Vec<CommitStatus>, Error> {
         self.pages(&["repos", owner, repo, "statuses", sha], &[])
             .await
+    }
+
+    /// Every status on the commit `reference` names, for a REST caller that may name a branch or
+    /// tag as well as give a SHA. A full commit ID goes to [`Self::statuses`], which takes it as
+    /// given. Anything else goes to `commits/{ref}/statuses`, where Forgejo looks for a branch,
+    /// then a tag, then a commit (`routers/api/v1/utils/git.go` `ResolveRefOrSha`), so a branch
+    /// name reads that branch even where a tag shares it.
+    pub async fn ref_statuses(
+        &self,
+        owner: &str,
+        repo: &str,
+        reference: &str,
+    ) -> Result<Vec<CommitStatus>, Error> {
+        if full_commit_id(reference) {
+            return self.statuses(owner, repo, reference).await;
+        }
+        self.pages(
+            &["repos", owner, repo, "commits", reference, "statuses"],
+            &[],
+        )
+        .await
     }
 
     pub async fn reviews(
