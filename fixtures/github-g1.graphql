@@ -962,6 +962,15 @@ type Query implements Node {
   repository( followRenames: Boolean = true name: String! owner: String! ): Repository
   node( id: ID! ): Node
   search( after: String before: String first: Int last: Int query: String! type: SearchType! ): SearchResultItemConnection!
+  rateLimit( dryRun: Boolean = false ): RateLimit
+}
+
+type RateLimit {
+  cost: Int!
+  limit: Int!
+  remaining: Int!
+  used: Int!
+  resetAt: DateTime!
 }
 
 interface Reactable {
