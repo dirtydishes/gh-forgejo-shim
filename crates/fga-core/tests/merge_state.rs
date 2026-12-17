@@ -337,3 +337,40 @@ async fn a_deleted_head_branch_reads_unknown_before_any_check() {
         "{seen:?}"
     );
 }
+
+/// Under a rule that blocks outdated branches too, a deleted head reads UNKNOWN and nothing asks
+/// whether it holds the base.
+#[tokio::test]
+async fn a_deleted_head_branch_reads_unknown_under_an_outdated_branch_rule() {
+    let (state, seen) = merge_state(Forge {
+        head_ref: "refs/pull/1/head",
+        ..Forge::default()
+    })
+    .await;
+    assert_eq!(state, "UNKNOWN");
+    assert!(
+        !seen.iter().any(|path| path.contains("/commits")),
+        "{seen:?}"
+    );
+}
+
+/// A base branch named like a ref (`heads/main`) names no commit in the behind check, which reads
+/// the PR's SHAs, so it reads BEHIND or CLEAN as the commits say.
+#[tokio::test]
+async fn a_base_branch_named_like_a_ref_is_settled_by_sha() {
+    for (lacks, expected) in [(json!([{"sha": BASE}]), "BEHIND"), (json!([]), "CLEAN")] {
+        let (state, seen) = merge_state(Forge {
+            base_ref: "heads/main",
+            rules: json!([{"rule_name":"heads/main","block_on_outdated_branch":true}]),
+            lacks: Some(lacks),
+            ..Forge::default()
+        })
+        .await;
+        assert_eq!(state, expected);
+        assert!(seen.contains(&lacks_read(BASE)), "{seen:?}");
+        assert!(
+            !seen.iter().any(|path| path.contains("/compare/")),
+            "{seen:?}"
+        );
+    }
+}
