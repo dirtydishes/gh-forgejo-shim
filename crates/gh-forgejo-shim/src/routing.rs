@@ -454,7 +454,7 @@ const AMBIGUOUS_SECRET_REPO: &str =
 
 /// Whether gh's `secret set`, `secret list` or `secret delete` takes the base repository, as for
 /// a repository or environment secret, and so refuses when several remotes are candidates and
-/// neither `-R` nor `GH_REPO` names one (`RequireNoAmbiguityBaseRepoFunc` in
+/// neither `-R` (even empty) nor `GH_REPO` names one (`RequireNoAmbiguityBaseRepoFunc` in
 /// `gh/pkg/cmd/secret/set/set.go`, and the same in `list` and `delete`). Not for an
 /// organization's secret (a non-empty `--org`), the user's (`--user`), or help. Any other word
 /// after `secret` counts, so an unclear call is refused rather than sent. `words` are read as
@@ -493,11 +493,13 @@ fn secret_takes_base_repo(words: &[String]) -> bool {
     if !words[at + 1..].iter().any(|word| !word.starts_with('-')) {
         return false;
     }
-    let (mut org, mut user, mut help) = (String::new(), false, false);
+    let (mut org, mut user, mut help, mut repo) = (String::new(), false, false, false);
     let mut set = |name: &str, value: &str| match name {
         "org" => org = value.to_string(),
         "user" => user = parse_bool(value),
         "help" => help = parse_bool(value),
+        // gh skips its check once the flag is given, whatever its value (`Changed("repo")`).
+        "repo" => repo = true,
         _ => {}
     };
     let mut rest = words.iter();
@@ -539,7 +541,7 @@ fn secret_takes_base_repo(words: &[String]) -> bool {
             }
         }
     }
-    !help && org.is_empty() && !user
+    !help && !repo && org.is_empty() && !user
 }
 
 /// Whether any argument or flag value holds one of the placeholders gh's `api` fills from the base
@@ -1871,6 +1873,11 @@ mod tests {
             &["secret", "list", "-o", "acme"],
             &["secret", "set", "--help"],
             &["secret", "set", "K", "-h"],
+            // gh skips its check whenever the repo flag is given, even empty (`Changed("repo")`).
+            &["-R", "x", "secret", "delete", "K"],
+            &["secret", "set", "K", "--repo="],
+            &["secret", "set", "K", "-R", ""],
+            &["secret", "list", "-R="],
             // The group alone prints its help.
             &["secret"],
             &["pr", "list"],
