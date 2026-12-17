@@ -124,5 +124,60 @@ class Utf8(unittest.TestCase):
         )
 
 
+# T3 Code's own merge mutation names the minified mutation function.
+MERGE = "m(`MergePullRequest`,{document:`mutation MergePullRequest{a}`});"
+
+
+class Kinds(unittest.TestCase):
+    """Each operation is a query or a mutation only when its bundle says which."""
+
+    def assertRefuses(self, bundle, message):
+        code, output, documents = extract(bundle)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn(message, output)
+        self.assertEqual(documents, {})
+
+    def test_minified_functions_name_the_kinds(self):
+        code, output, documents = extract(CORE + MERGE + "q(`Other`,{document:`query Other{b}`});")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(
+            documents,
+            {
+                "query-PullRequestCore.graphql": "query PullRequestCore{a}\n",
+                "mutation-MergePullRequest.graphql": "mutation MergePullRequest{a}\n",
+                "query-Other.graphql": "query Other{b}\n",
+            },
+        )
+
+    def test_a_third_minified_function(self):
+        self.assertRefuses(CORE + MERGE + "z(`Third`,{document:`query Third{a}`});", "Third")
+
+    def test_a_third_minified_function_without_a_merge(self):
+        self.assertRefuses(CORE + "z(`Third`,{document:`query Third{a}`});", "Third")
+
+    def test_one_minified_function_for_both_kinds(self):
+        self.assertRefuses(CORE + "q(`MergePullRequest`,{document:`mutation MergePullRequest{a}`});", "MergePullRequest")
+
+    def test_minified_mutation_holding_a_query(self):
+        self.assertRefuses(CORE + MERGE + "m(`Other`,{document:`query Other{a}`});", "Other")
+
+    def test_minified_document_under_another_name(self):
+        self.assertRefuses(CORE + "q(`Other`,{document:`query Another{a}`});", "Other")
+
+    def test_readable_mutation_holding_a_query(self):
+        self.assertRefuses('mutation("Named", {\n  document: "query Named{a}"\n});', "Named")
+
+    def test_readable_kinds(self):
+        code, output, documents = extract(
+            'query$1("Named", {\n  document: "query Named($a:Int){b}"\n});'
+            'mutation("Change", {\n  document: "mutation Change{b}"\n});'
+        )
+        self.assertEqual(code, 0, output)
+        self.assertEqual(
+            documents,
+            {"query-Named.graphql": "query Named($a:Int){b}\n", "mutation-Change.graphql": "mutation Change{b}\n"},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
