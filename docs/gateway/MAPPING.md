@@ -63,12 +63,17 @@ Forgejo has commit statuses only. Reads return the state in the field **`status`
 `success`, `error`, `failure`, `warning`). Forgejo Actions jobs report through them, with context
 `"<workflow> / <job> (<event>)"` and `target_url` pointing to the Actions run.
 
-The gateway reads `statuses/{sha}`, never `commits/{ref}/statuses`. Forgejo resolves the latter's
-`{ref}` as a branch, then a tag, then a commit (`routers/api/v1/utils/git.go` `ResolveRefOrSha`),
-so a branch pushed under a PR's head SHA would answer with another commit's statuses. The former
-takes a full commit ID as given and resolves anything else as git does (`git cat-file`), so REST
-callers can still name a branch. Where a tag and a branch share that name, git, and so the gateway,
-takes the tag.
+GraphQL and `gh pr checks` read a PR's head by SHA alone, from `statuses/{sha}`, never
+`commits/{ref}/statuses`. Forgejo resolves the latter's `{ref}` as a branch, then a tag, then a
+commit (`routers/api/v1/utils/git.go` `ResolveRefOrSha`), so a branch pushed under a PR's head SHA
+would answer with another commit's statuses. The former takes a full commit ID as given.
+
+REST `commits/{ref}/status` and `commits/{ref}/check-runs` send a full commit ID to
+`statuses/{sha}` for the same reason, and any other `{ref}` to `commits/{ref}/statuses`, so a
+branch name reads that branch even where a tag shares it. `statuses/{sha}` would resolve a name as
+git does (`git cat-file`), preferring the tag. Both routes end in the same handler, so they answer
+the same `CommitStatus` list, paged by `page` and `limit` with `Link` and `X-Total-Count` headers
+(`routers/api/v1/repo/status.go`, identical in Forgejo 15.0.14, 16.0.7 and 17.0.4).
 
 - **Decision: Actions statuses become `CheckRun`; everything else becomes `StatusContext`.** gh, ChatGPT
   and Claude render CheckRuns with workflow and event information. Identify an Actions status by its
