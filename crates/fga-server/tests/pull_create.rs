@@ -106,6 +106,21 @@ async fn start(prefixes: WipPrefixes, media: bool) -> (String, Arc<Mutex<Recorde
             "/api/v1/repos/o/archived",
             get(|| async { Json(repository("archived", true)) }),
         )
+        .route("/api/v1/repos/fork/r", get(|| async {
+            let mut fork = repository("r", false);
+            fork["id"] = json!(2);
+            fork["fork"] = json!(true);
+            fork["owner"] = user("fork");
+            fork["full_name"] = json!("fork/r");
+            fork["parent"] = repository("r", false);
+            Json(fork)
+        }))
+        .route("/api/v1/repos/fork/r/git/commits/{rev}", get(move |Path(rev): Path<String>| async move {
+            match rev.as_str() {
+                "gone" => not_found(),
+                _ => Json(commit(branch_sha(&rev).unwrap_or(HEAD))).into_response(),
+            }
+        }))
         // A private repository this token can't see: every read is a bare 404.
         .route("/api/v1/repos/o/hidden", get(move || async move { not_found() }))
         .route(
@@ -430,7 +445,7 @@ async fn a_duplicate_is_github_s_422() {
 #[tokio::test]
 async fn an_empty_pull_request_is_github_s_422_before_any_write() {
     let (gateway, recorded) = start(WipPrefixes::default(), false).await;
-    for head in ["same", "behind", "main"] {
+    for head in ["same", "behind", "main", "fork:same", "fork:behind"] {
         let reply = create(&gateway, "r", t3_request(head)).await;
         assert_eq!(reply.status, 422, "{head}: {}", reply.body);
         assert_eq!(reply.body["message"], "Validation Failed");

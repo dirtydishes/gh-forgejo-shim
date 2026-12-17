@@ -414,16 +414,33 @@ pub async fn create_pull(
         Ok(body) => body,
         Err(error) => return refused_because(error),
     };
-    // The base must exist before a write. A same-repository head must too, with a commit the base
-    // lacks: Forgejo would create an empty pull request where GitHub refuses one. A fork's head is
-    // left to Forgejo, which finds the fork.
+    // Forgejo can create an empty pull request. Check for commits beyond the base first.
     let base_commit = match session.resolve_commit(&owner, &name, &base).await {
         Ok(commit) => commit,
         Err(Error::NotFound) => return invalid("base"),
         Err(error) => return rest_error(error),
     };
-    if same_repository {
-        let head_commit = match session.resolve_commit(&owner, &name, head_branch).await {
+    // Forgejo finds a fork by owner, even after a rename. Only compare a repository we
+    // can identify as the actual fork. Never substitute a different explicitly named head.
+    let source = if same_repository {
+        Some((owner.as_str(), name.as_str()))
+    } else {
+        let user = head_owner.unwrap_or(&owner);
+        let repo = new.head_repo.as_deref().unwrap_or(&name);
+        match session.repository(user, repo).await {
+            Ok(fork)
+                if fork.parent.as_ref().is_some_and(|p| p.id == repository.id)
+                    && fork.owner.login.eq_ignore_ascii_case(user) =>
+            {
+                Some((user, repo))
+            }
+            Err(error) if !matches!(error, Error::NotFound) => return rest_error(error),
+            _ if new.head_repo.is_some() => return invalid("head_repo"),
+            _ => None,
+        }
+    };
+    if let Some((user, repo)) = source {
+        let head_commit = match session.resolve_commit(user, repo, head_branch).await {
             Ok(commit) => commit,
             Err(Error::NotFound) => return invalid("head"),
             Err(error) => return rest_error(error),
