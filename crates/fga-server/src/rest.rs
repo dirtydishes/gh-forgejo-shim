@@ -507,8 +507,9 @@ pub async fn create_pull(
                 .into_response()
         }
         Err(WriteError::Archived) => archived(),
-        // The base exists, so what Forgejo couldn't find is the head: a fork, its owner or branch.
-        Err(WriteError::Transport(Error::NotFound)) => invalid("head"),
+        // A resolved commit need not be a branch. Forgejo also returns 404 when
+        // pull requests are disabled, so the response cannot identify a bad field.
+        Err(WriteError::Transport(Error::NotFound)) => refused(json!([])),
         Err(WriteError::Transport(error)) => rest_error(error),
         Err(error @ (WriteError::PullExists(_) | WriteError::NoCommits { .. })) => {
             refused_because(error)

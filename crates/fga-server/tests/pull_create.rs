@@ -642,10 +642,17 @@ async fn repository_case_does_not_trigger_a_fork_edit() {
 }
 
 #[tokio::test]
+async fn ambiguous_create_failure_does_not_blame_a_valid_head() {
+    let (gateway, _) = start(WipPrefixes::default(), false).await;
+    let reply = create(&gateway, "r", t3_request("disabled")).await;
+    assert_eq!(reply.status, 422);
+    assert_ne!(reply.body["errors"][0]["field"], "head");
+}
+
+#[tokio::test]
 async fn renamed_fork_with_no_commits_makes_no_write() {
     let (gateway, recorded) = start(WipPrefixes::default(), false).await;
     let reply = create(&gateway, "r", t3_request("renamed:main")).await;
     assert_eq!(reply.status, 422);
     assert!(recorded.lock().unwrap().creates.is_empty());
 }
-
