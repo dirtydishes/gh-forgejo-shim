@@ -398,7 +398,7 @@ async fn pr_commits_are_oldest_first_so_last_one_is_the_head() {
 }
 
 #[tokio::test]
-async fn retries_ambiguous_mergeability_once_and_uses_reverse_compare_for_behind() {
+async fn retries_ambiguous_mergeability_once_and_compares_branches_by_name() {
     use std::sync::{Arc, Mutex};
     let hits = Arc::new(Mutex::new(HashMap::<i32, usize>::new()));
     let upstream = Router::new()
@@ -422,15 +422,19 @@ async fn retries_ambiguous_mergeability_once_and_uses_reverse_compare_for_behind
             }),
         )
         .route(
-            "/api/v1/repos/e2e/oracle/compare/{refs}",
+            "/api/v1/repos/e2e/oracle/compare/{*refs}",
             get(
-                |axum::extract::Path(refs): axum::extract::Path<String>| async move {
-                    Json(match refs.as_str() {
-                        // The head has 3 commits the base lacks; the base has none the head lacks.
-                        "base...head" => json!({"total_commits":3}),
-                        "head...base" => json!({"total_commits":0}),
-                        _ => panic!("unexpected compare"),
-                    })
+                |axum::extract::Path(refs): axum::extract::Path<String>,
+                 Query(query): Query<HashMap<String, String>>| async move {
+                    assert_eq!(query["files"], "false");
+                    assert_eq!(query["verification"], "false");
+                    match refs.as_str() {
+                        "release/1...feature" => Json(json!({"total_commits":1,
+                            "commits":[{"sha":"h","parents":[{"sha":"b"}]}]}))
+                        .into_response(),
+                        "main...gone" => StatusCode::NOT_FOUND.into_response(),
+                        _ => panic!("unexpected compare {refs}"),
+                    }
                 },
             ),
         );
@@ -460,18 +464,23 @@ async fn retries_ambiguous_mergeability_once_and_uses_reverse_compare_for_behind
         *hits.lock().unwrap(),
         HashMap::from([(1, 2), (2, 2), (3, 1)])
     );
-    // behind(base, head) asks whether the head lacks base commits.
-    assert!(
-        !session
-            .behind("e2e", "oracle", "base", "head")
-            .await
-            .unwrap()
-    );
-    assert!(
+    // The compare names branches, slashes and all; one Forgejo can't make is `None`.
+    assert_eq!(
         session
-            .behind("e2e", "oracle", "head", "base")
+            .branch_commits("e2e", "oracle", "release/1", "feature")
             .await
-            .unwrap()
+            .unwrap(),
+        Some(vec![fga_core::forgejo::ComparedCommit {
+            sha: "h".into(),
+            parents: vec!["b".into()]
+        }])
+    );
+    assert_eq!(
+        session
+            .branch_commits("e2e", "oracle", "main", "gone")
+            .await
+            .unwrap(),
+        None
     );
     server.abort();
 }
