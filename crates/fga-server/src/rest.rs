@@ -2,15 +2,15 @@ use crate::{AppState, Host, rest_error};
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header::LOCATION},
     response::{IntoResponse, Response},
 };
 use fga_core::{
-    forgejo::{Error, Session, WriteError},
+    forgejo::{CreatePull, Error, PullRequest, Session, WriteError},
     map,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -266,14 +266,222 @@ pub async fn pull(
         };
     }
     match session.pull_request(&owner, &repo, number).await {
-        Ok(pr) => {
-            let mut value = map::pull_request(&pr, &host.wip_prefixes);
-            // MAPPING §2: Forgejo's false never proves a conflict, so REST reports null, not false.
-            let mergeable = map::mergeable(&pr) == map::MergeableState::Mergeable;
-            value["mergeable"] = json!(mergeable.then_some(true));
-            Json(value).into_response()
-        }
+        Ok(pr) => Json(rest_pull(&host, &pr)).into_response(),
         Err(e) => rest_error(e),
+    }
+}
+
+/// A pull request as `GET /repos/{o}/{r}/pulls/{n}` gives it.
+fn rest_pull(host: &Host, pr: &PullRequest) -> Value {
+    let mut value = map::pull_request(pr, &host.wip_prefixes);
+    // MAPPING §2: Forgejo's false never proves a conflict, so REST reports null, not false.
+    let mergeable = map::mergeable(pr) == map::MergeableState::Mergeable;
+    value["mergeable"] = json!(mergeable.then_some(true));
+    value
+}
+
+const CREATE_PULL_DOCS: &str = "https://docs.github.com/rest/pulls/pulls#create-a-pull-request";
+
+/// GitHub's body for `POST /repos/{o}/{r}/pulls`. T3 Code sends `base`, `head`, `title`, `body`,
+/// `maintainer_can_modify` and, for a draft, `draft`.
+#[derive(Deserialize)]
+pub struct NewPull {
+    title: Option<String>,
+    body: Option<String>,
+    head: Option<String>,
+    base: Option<String>,
+    head_repo: Option<String>,
+    draft: Option<bool>,
+    maintainer_can_modify: Option<bool>,
+    issue: Option<Value>,
+}
+
+/// GitHub's 422 for a create it refuses, with `errors` saying why.
+fn refused(errors: Value) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({"message": "Validation Failed", "errors": errors,
+            "documentation_url": CREATE_PULL_DOCS})),
+    )
+        .into_response()
+}
+
+fn refused_because(message: impl std::fmt::Display) -> Response {
+    refused(json!([{"resource": "PullRequest", "code": "custom", "message": message.to_string()}]))
+}
+
+fn invalid(field: &str) -> Response {
+    refused(json!([{"resource": "PullRequest", "code": "invalid", "field": field}]))
+}
+
+fn archived() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"message": WriteError::Archived.to_string(),
+            "documentation_url": CREATE_PULL_DOCS})),
+    )
+        .into_response()
+}
+
+/// `POST /repos/{o}/{r}/pulls`, the create T3 Code sends. It maps the request as GraphQL's
+/// `createPullRequest` does: the title and body get back the Forgejo links of any gateway image
+/// links, a draft's title gets the WIP prefix, `head` may be `owner:branch` for a fork, and a fork
+/// gets maintainer edits unless `maintainer_can_modify` is false. A repository the token can't read
+/// is GitHub's 404 and an archived one its 403, before anything else. Missing or unknown branches,
+/// a same-repository head with no commits beyond its base, and a duplicate are GitHub's 422.
+/// The create goes to Forgejo at most once, and once Forgejo has created the pull request the
+/// answer is 201 with the pull request as a REST read gives it.
+pub async fn create_pull(
+    Extension(host): Extension<Arc<Host>>,
+    Extension(session): Extension<Session>,
+    Path((owner, name)): Path<(String, String)>,
+    body: axum::body::Bytes,
+) -> Response {
+    // GitHub reads the body as JSON whatever its `Content-Type`.
+    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"message": "Problems parsing JSON", "documentation_url": CREATE_PULL_DOCS}),
+            ),
+        )
+            .into_response();
+    };
+    let repository = match session.repository(&owner, &name).await {
+        Ok(repository) => repository,
+        Err(error) => return rest_error(error),
+    };
+    if repository.archived {
+        return archived();
+    }
+    let Ok(new) = serde_json::from_value::<NewPull>(request) else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"message": "Invalid request.", "documentation_url": CREATE_PULL_DOCS})),
+        )
+            .into_response();
+    };
+    // GitHub can turn an issue into a pull request; Forgejo can't.
+    if new.issue.is_some() {
+        return invalid("issue");
+    }
+    let given = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
+    let (title, head, base) = (given(new.title), given(new.head), given(new.base));
+    let missing: Vec<Value> = [("title", &title), ("head", &head), ("base", &base)]
+        .into_iter()
+        .filter(|(_, value)| value.is_none())
+        .map(|(field, _)| json!({"resource": "PullRequest", "code": "missing_field", "field": field}))
+        .collect();
+    let (Some(title), Some(head), Some(base)) = (title, head, base) else {
+        return refused(Value::Array(missing));
+    };
+    // `branch` or `owner:branch`, as Forgejo reads it (`parseCompareInfo`).
+    let (head_owner, head_branch) = match head.split_once(':') {
+        Some((owner, branch)) => (Some(owner), branch),
+        None => (None, head.as_str()),
+    };
+    if head_branch.is_empty() || head_branch.contains(':') || head_owner == Some("") {
+        return invalid("head");
+    }
+    let same_repository = head_owner.is_none_or(|head| head.eq_ignore_ascii_case(&owner));
+    // `head_repo` names another repository of the same owner, which Forgejo can't take a head
+    // from: an owner can't fork its own repository.
+    if same_repository
+        && new
+            .head_repo
+            .as_deref()
+            .is_some_and(|head_repo| !head_repo.eq_ignore_ascii_case(&repository.name))
+    {
+        return invalid("head_repo");
+    }
+    let restore = |text: &str| match &host.media {
+        Some(media) => media.restore_markdown(text, &session, &host.public_url),
+        None => Ok(text.to_owned()),
+    };
+    let title = match restore(&title) {
+        Ok(title) => title,
+        Err(error) => return refused_because(error),
+    };
+    let title = if new.draft == Some(true) {
+        match host.wip_prefixes.draft_title(&title) {
+            Some(title) => title,
+            None => return refused_because("Drafts require a configured WIP prefix"),
+        }
+    } else {
+        title
+    };
+    let body = match restore(new.body.as_deref().unwrap_or("")) {
+        Ok(body) => body,
+        Err(error) => return refused_because(error),
+    };
+    // The base must exist before a write. A same-repository head must too, with a commit the base
+    // lacks: Forgejo would create an empty pull request where GitHub refuses one. A fork's head is
+    // left to Forgejo, which finds the fork.
+    let base_commit = match session.resolve_commit(&owner, &name, &base).await {
+        Ok(commit) => commit,
+        Err(Error::NotFound) => return invalid("base"),
+        Err(error) => return rest_error(error),
+    };
+    if same_repository {
+        let head_commit = match session.resolve_commit(&owner, &name, head_branch).await {
+            Ok(commit) => commit,
+            Err(Error::NotFound) => return invalid("head"),
+            Err(error) => return rest_error(error),
+        };
+        let ahead = if head_commit.sha == base_commit.sha {
+            Some(0)
+        } else {
+            match session
+                .commits_missing_from(&owner, &name, &head_commit.sha, &base_commit.sha)
+                .await
+            {
+                Ok(ahead) => ahead,
+                // Unknown: let Forgejo decide.
+                Err(Error::NotFound) => None,
+                Err(error) => return rest_error(error),
+            }
+        };
+        if ahead == Some(0) {
+            return refused_because(format!("No commits between {base} and {head}"));
+        }
+    }
+    let opened = session
+        .open_pull(
+            &owner,
+            &name,
+            CreatePull {
+                base: &base,
+                head: &head,
+                title: &title,
+                body: &body,
+            },
+            new.maintainer_can_modify.unwrap_or(true),
+        )
+        .await;
+    match opened {
+        Ok(opened) => {
+            let location = map::api_url(
+                &host.public_url,
+                &owner,
+                &name,
+                &["pulls", &opened.pull.number.to_string()],
+            );
+            (
+                StatusCode::CREATED,
+                [(LOCATION, location.to_string())],
+                Json(rest_pull(&host, &opened.pull)),
+            )
+                .into_response()
+        }
+        Err(WriteError::Archived) => archived(),
+        // The base exists, so what Forgejo couldn't find is the head: a fork, its owner or branch.
+        Err(WriteError::Transport(Error::NotFound)) => invalid("head"),
+        Err(WriteError::Transport(error)) => rest_error(error),
+        Err(error @ (WriteError::PullExists(_) | WriteError::NoCommits { .. })) => {
+            refused_because(error)
+        }
+        // Any other refusal of the input, such as a head repository the user can't read.
+        Err(_) => refused(json!([])),
     }
 }
 
