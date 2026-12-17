@@ -2577,3 +2577,93 @@ fn a_forge_ssh_sends_elsewhere_is_in_reach() {
     assert_eq!(reported(&report, "GH_CONFIG_DIR"), "unset", "plain gh ran");
     assert_eq!(reported(&report, "GH_REPO"), "unset");
 }
+
+/// `gh secret set`, `list` and `delete` refuse when several remotes could be the repository,
+/// unless the user chose one with `-R` or their own `GH_REPO`: gh reads any `GH_REPO` as that
+/// choice. The repository the wrapper hands gh for a remote gh drops isn't one, so the wrapper
+/// gives gh's refusal before gh runs, and no secret is read or sent (#353).
+#[test]
+fn a_forge_ssh_sends_elsewhere_refuses_an_ambiguous_secret_target() {
+    let _serial = serial();
+    const AMBIGUOUS: &str =
+        "multiple remotes detected. please specify which repo to use by providing the -R, --repo argument";
+    // Two forge remotes, and a forge `upstream` beside a github.com `origin` that gh knows.
+    let forks = RenamedFixture::new("ssh://git@forge.test:2222/o/r.git");
+    forks.git(&[
+        "remote",
+        "add",
+        "fork",
+        "ssh://git@forge.test:2222/me/r.git",
+    ]);
+    forks.fixture.user_hosts(FORGE_LOGIN);
+    let hub = RenamedFixture::new("https://github.com/o/r.git");
+    hub.git(&[
+        "remote",
+        "add",
+        "upstream",
+        "ssh://git@forge.test:2222/o/r.git",
+    ]);
+    hub.fixture.user_hosts(&format!(
+        "github.com:\n    oauth_token: dummy-hub-login\n{FORGE_LOGIN}"
+    ));
+    for renamed in [&forks, &hub] {
+        for args in [
+            &["secret", "set", "DUMMY", "--body", "dummy-value"][..],
+            &["secret", "set", "DUMMY", "-bdummy-value", "--env", "prod"],
+            &["secret", "set", "-f", "dummy.env"],
+            &["secret", "set", "DUMMY", "--org="],
+            &["secret", "set", "DUMMY", "-u=false"],
+            &["secret", "set", "DUMMY", "--body", "--org"],
+            &["secret", "set", "DUMMY", "--body", "-h"],
+            &["secret", "delete", "DUMMY"],
+            &["secret", "remove", "DUMMY", "--env", "prod"],
+            &["secret", "list"],
+            &["secret", "ls", "-e", "prod"],
+        ] {
+            renamed.refused(args, &[], AMBIGUOUS);
+        }
+        // The user's own choice still decides, as for gh, and the wrapper leaves it alone.
+        let report = renamed.ran(
+            &[
+                "secret",
+                "set",
+                "DUMMY",
+                "--body",
+                "dummy-value",
+                "-R",
+                "forge.test/o/r",
+            ],
+            &[],
+        );
+        assert_eq!(reported(&report, "GH_REPO"), "unset", "{report}");
+        let report = renamed.ran(
+            &["secret", "delete", "DUMMY"],
+            &[("GH_REPO", "forge.test/o/r")],
+        );
+        assert_eq!(reported(&report, "GH_REPO"), "forge.test/o/r", "{report}");
+        // Organization and user secrets take no repository, so gh never asks; help writes nothing.
+        for args in [
+            &[
+                "secret",
+                "set",
+                "DUMMY",
+                "--org",
+                "acme",
+                "--body",
+                "dummy-value",
+            ][..],
+            &["secret", "set", "DUMMY", "-oacme", "-bdummy-value"],
+            &["secret", "delete", "DUMMY", "--user"],
+            &["secret", "list", "-u"],
+            &["secret", "set", "--help"],
+        ] {
+            let report = renamed.ran(args, &[]);
+            assert_eq!(reported(&report, "GH_REPO"), "forge.test/o/r", "{args:?}");
+        }
+    }
+    // One forge remote is no choice to make: the secret goes to its repository, as before.
+    let single = RenamedFixture::new("ssh://git@forge.test:2222/o/r.git");
+    single.fixture.user_hosts(FORGE_LOGIN);
+    let report = single.ran(&["secret", "set", "DUMMY", "--body", "dummy-value"], &[]);
+    assert_eq!(reported(&report, "GH_REPO"), "forge.test/o/r");
+}

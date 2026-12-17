@@ -37,6 +37,10 @@ pub struct Detection {
     /// read that remote under its own host instead. gh drops such a remote, so it can't find
     /// `repo` itself.
     pub ssh_hostname: Option<String>,
+    /// How many remotes gh chose `repo` among, when it came from the checkout's remotes; 0
+    /// otherwise. gh's `secret set`, `list` and `delete` refuse when there's more than one
+    /// (`gh/pkg/cmd/secret/shared/base_repo.go` `RequireNoAmbiguityBaseRepoFunc`).
+    pub candidates: usize,
 }
 
 impl Detection {
@@ -45,6 +49,7 @@ impl Detection {
             repo: Some(repo),
             source: source.to_string(),
             ssh_hostname: None,
+            candidates: 0,
         }
     }
 
@@ -53,6 +58,7 @@ impl Detection {
             repo: None,
             source: "unknown".to_string(),
             ssh_hostname: None,
+            candidates: 0,
         }
     }
 }
@@ -298,13 +304,7 @@ pub fn detect_repo_by_own_host(
             _ => remote.clone(),
         })
         .collect::<Vec<_>>();
-    base_repo_from_remotes(&remotes, hosts, saved_default).map_or_else(
-        Detection::unknown,
-        |(repo, source, ssh_hostname)| Detection {
-            ssh_hostname,
-            ..Detection::found(repo, source)
-        },
-    )
+    base_repo_from_remotes(&remotes, hosts, saved_default).unwrap_or_else(Detection::unknown)
 }
 
 /// gh's top-level commands in v2.103.3, with cobra's short names and the help topics: the names
@@ -579,12 +579,12 @@ fn override_repo(spec: &str, hosts: &GhHosts) -> Option<RepoRef> {
 /// (`gh/pkg/cmd/factory/remote_resolver.go`, `gh/context/context.go` `BaseRepo`). With several
 /// candidates and a terminal, gh would also ask the API about the repository network; the
 /// wrapper takes the first candidate, which is what gh does without a terminal. Also the chosen
-/// remote's `ssh_hostname`.
+/// remote's `ssh_hostname`, and how many candidates there were.
 fn base_repo_from_remotes(
     remotes: &[Remote],
     hosts: &GhHosts,
     saved_default: bool,
-) -> Option<(RepoRef, &'static str, Option<String>)> {
+) -> Option<Detection> {
     // gh sorts every remote with Go's unstable `sort.Sort`, then filters by host
     // (`remote_resolver.go`). Equally ranked remotes beyond 12 come out in that sort's own order.
     let mut remotes = remotes.to_vec();
@@ -606,31 +606,30 @@ fn base_repo_from_remotes(
         }
     }
 
+    let candidates = remotes.len();
+    let chosen = |repo: RepoRef, source: &str, remote: &Remote| Detection {
+        ssh_hostname: remote.ssh_hostname.clone(),
+        candidates,
+        ..Detection::found(repo, source)
+    };
     for remote in remotes.iter().filter(|_| saved_default) {
         match remote.resolved.as_deref() {
-            Some("base") => {
-                return Some((
-                    remote.repo.clone(),
-                    "repo set-default",
-                    remote.ssh_hostname.clone(),
-                ))
-            }
+            Some("base") => return Some(chosen(remote.repo.clone(), "repo set-default", remote)),
             Some(value) if !value.is_empty() => {
                 let saved = override_repo(value, hosts)?;
                 // `ghrepo.NewWithHost` normalizes the remote's host a second time.
-                return Some((
+                return Some(chosen(
                     gh_repo(&remote.repo.host, &saved.owner, &saved.name),
                     "repo set-default",
-                    remote.ssh_hostname.clone(),
+                    remote,
                 ));
             }
             _ => {}
         }
     }
     remotes
-        .into_iter()
-        .next()
-        .map(|remote| (remote.repo, "git remote", remote.ssh_hostname))
+        .first()
+        .map(|remote| chosen(remote.repo.clone(), "git remote", remote))
 }
 
 #[derive(Debug, Clone)]

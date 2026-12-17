@@ -207,8 +207,10 @@ remotes it kept, so a command that finds a PR from the branch (`pr view`, `pr ch
 with no selector, and `pr create` without `--head`, on a branch that tracks the remote) fails with
 gh's "could not resolve remote". gh also reads `GH_REPO` as a repository the user chose: `gh
 browse PATH` takes the path from the repository root, `gh repo fork --remote` forks before it
-fails to find the remote, `gh secret` skips its question about several remotes, and `gh pr create`
-skips local templates. A user's own `GH_REPO`, `-R` or URL argument decides first, as for gh, so
+fails to find the remote, and `gh pr create` skips local templates. `gh secret set`, `list` and
+`delete` would skip the refusal gh gives for a repository or environment secret when several
+remotes are candidates, so the wrapper gives that refusal itself, before gh runs and before any
+secret is read. A user's own `GH_REPO`, `-R` or URL argument decides first, as for gh, so
 the wrapper never sets `GH_REPO` then. Such a remote also counts as a forge in reach (above), and
 as a forge remote for the push check (below), its SSH URL's host read as gh reads it, a leading
 `www.` dropped: git pushes to the address SSH gives, so `gh pr create` is refused unless the
