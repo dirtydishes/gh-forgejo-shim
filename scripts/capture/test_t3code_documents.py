@@ -16,16 +16,16 @@ def extract(bundle):
     """Runs the script on `bundle` and returns (exit code, output, {file name: document})."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "bundle.mjs"
-        path.write_text(bundle)
+        path.write_text(bundle, encoding="utf-8")
         out = Path(tmp) / "out"
         try:
             run = subprocess.run(
                 ["node", "--max-old-space-size=64", str(SCRIPT), str(path), str(out)],
-                capture_output=True, text=True, timeout=SECONDS,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=SECONDS,
             )
         except subprocess.TimeoutExpired:
             raise AssertionError(f"still running after {SECONDS} s") from None
-        documents = {f.name: f.read_text() for f in out.glob("*.graphql")} if out.exists() else {}
+        documents = {f.name: f.read_text(encoding="utf-8") for f in out.glob("*.graphql")} if out.exists() else {}
         return run.returncode, run.stdout + run.stderr, documents
 
 
@@ -91,6 +91,36 @@ class Escapes(unittest.TestCase):
             + "q(`Other`,{document:{variables:[],selections:[{name:'a',body:[`(b:\"\\``,\"c\\\"\",')']}],"
             + "fragments:[]}});",
             "query-Other.graphql", 'query Other{a(b:"`c")}',
+        )
+
+
+class Utf8(unittest.TestCase):
+    """A bundle is UTF-8; a document keeps every character it holds."""
+
+    TEXT = "caf\u00e9 \u65e5\u672c\u8a9e \U0001f389"
+
+    def assertKeeps(self, bundle, name, document):
+        code, output, documents = extract(bundle)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(documents.get(name), document + "\n")
+
+    def test_readable_document(self):
+        self.assertKeeps(
+            f'query$1("Named", {{\n  document: "query Named{{a(b:\\"{self.TEXT}\\")}}"\n}});',
+            "query-Named.graphql", f'query Named{{a(b:"{self.TEXT}")}}',
+        )
+
+    def test_minified_document(self):
+        self.assertKeeps(
+            CORE + f'q(`Other`,{{document:`query Other{{a(b:"{self.TEXT}")}}`}});',
+            "query-Other.graphql", f'query Other{{a(b:"{self.TEXT}")}}',
+        )
+
+    def test_minified_template(self):
+        self.assertKeeps(
+            CORE + f"q(`Other`,{{document:{{variables:[],selections:[{{name:'a',body:['(b:\"{self.TEXT}\")']}}],"
+            + "fragments:[]}});",
+            "query-Other.graphql", f'query Other{{a(b:"{self.TEXT}")}}',
         )
 
 

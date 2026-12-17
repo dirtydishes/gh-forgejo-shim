@@ -17,7 +17,7 @@ if (!bundle || !out) {
   console.error('usage: t3code-documents.mjs <server bundle .mjs> <output dir> [prefixes]');
   process.exit(2);
 }
-const src = fs.readFileSync(bundle, 'latin1');
+const src = fs.readFileSync(bundle, 'utf8');
 const prefixes = prefixList ? prefixList.split(',') : [''];
 fs.mkdirSync(out, { recursive: true });
 
