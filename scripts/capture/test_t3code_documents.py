@@ -179,5 +179,57 @@ class Kinds(unittest.TestCase):
         )
 
 
+# T3 Code's GitHubGraphQlAuth, as each kind of bundle spells it.
+MINIFIED_COST = "e=t.replace(/^query \\w+(?:\\([^{}]*\\))?\\{/,`$&rateLimit{cost} `);"
+READABLE_COST = "query = query.replace(/^query \\w+(?:\\([^{}]*\\))?\\{/, '$&rateLimit{cost} ');\n"
+TEMPLATE = "q(`Built`,{document:{variables:[{name:'a',body:'Int'}],selections:[{name:'b',body:[]}],fragments:[]}});"
+
+
+class RateLimitCost(unittest.TestCase):
+    """Where the bundle adds `rateLimit{cost}` to each query it sends, the written queries carry it
+    and the mutations don't."""
+
+    def test_minified_bundle_with_the_replacement(self):
+        code, output, documents = extract(MINIFIED_COST + CORE + MERGE + TEMPLATE)
+        self.assertEqual(code, 0, output)
+        self.assertIn("queries with rateLimit{cost}", output)
+        self.assertEqual(
+            documents,
+            {
+                "query-PullRequestCore.graphql": "query PullRequestCore{rateLimit{cost} a}\n",
+                "mutation-MergePullRequest.graphql": "mutation MergePullRequest{a}\n",
+                "query-Built.graphql": "query Built($a:Int){rateLimit{cost} b}\n",
+            },
+        )
+
+    def test_minified_bundle_without_the_replacement(self):
+        code, output, documents = extract(CORE + MERGE + TEMPLATE)
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("rateLimit", output)
+        self.assertEqual(
+            documents,
+            {
+                "query-PullRequestCore.graphql": "query PullRequestCore{a}\n",
+                "mutation-MergePullRequest.graphql": "mutation MergePullRequest{a}\n",
+                "query-Built.graphql": "query Built($a:Int){b}\n",
+            },
+        )
+
+    def test_readable_bundle_with_the_replacement(self):
+        code, output, documents = extract(
+            READABLE_COST
+            + 'query$1("Named", {\n  document: "query Named($a:[Int!]){b}"\n});'
+            + 'mutation("Change", {\n  document: "mutation Change($a:Int){b}"\n});'
+        )
+        self.assertEqual(code, 0, output)
+        self.assertEqual(
+            documents,
+            {
+                "query-Named.graphql": "query Named($a:[Int!]){rateLimit{cost} b}\n",
+                "mutation-Change.graphql": "mutation Change($a:Int){b}\n",
+            },
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
