@@ -154,8 +154,8 @@ merged → `UNKNOWN`):
 
 1. `mergeable == UNKNOWN` → `UNKNOWN`.
 2. `mergeable == CONFLICTING` → `DIRTY`.
-2a. The head or base SHA isn't a full commit ID → `UNKNOWN`. Forgejo looks anything shorter up as
-   a name, and gives a deleted base branch an empty SHA until it closes the PR. So is a head branch
+2a. The head or base SHA isn't a full commit ID → `UNKNOWN`. Forgejo looks anything else, such as
+   an abbreviated SHA, up as a name first, and gives a deleted base branch an empty SHA until it closes the PR. So is a head branch
    that's gone, before any check is read: Forgejo still lists the PR, with the saved commit as its
    head, but refuses to merge it.
 3. ~~`isDraft` → `DRAFT`~~. **Removed in v1:** the GitHub twin reports `CLEAN` for a clean draft

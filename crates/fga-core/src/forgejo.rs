@@ -769,8 +769,9 @@ impl Session {
     /// Every status on commit `sha`. Forgejo takes a full commit ID here as given, where
     /// `commits/{ref}/statuses` would first look for a branch or tag of that name
     /// (`routers/api/v1/repo/status.go`, `routers/api/v1/utils/git.go`), so a branch pushed under a
-    /// PR's head SHA can't stand in its statuses. Forgejo resolves anything shorter as git does,
-    /// preferring a tag to a branch of the same name; [`Self::ref_statuses`] reads a name.
+    /// PR's head SHA can't stand in its statuses. Anything that isn't a full commit ID, such as a
+    /// branch name or an abbreviated SHA, Forgejo resolves as git does, preferring a tag to a
+    /// branch of the same name; [`Self::ref_statuses`] reads a name.
     pub async fn statuses(
         &self,
         owner: &str,
