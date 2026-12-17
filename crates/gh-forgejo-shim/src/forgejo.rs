@@ -1,7 +1,8 @@
 use std::fmt;
 use std::time::Duration;
 
-use fga_core::forgejo::{BranchSummary, CommitStatus, Protection, Review};
+pub use fga_core::forgejo::ComparedCommit;
+use fga_core::forgejo::{compared_commits, BranchSummary, CommitStatus, Protection, Review};
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION, USER_AGENT};
 use reqwest::redirect::Policy;
@@ -186,13 +187,6 @@ pub struct Answer {
     pub location: Option<String>,
     /// `null` when the body isn't JSON.
     pub body: Value,
-}
-
-/// A commit in a compare's list, with the commits it was built on.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ComparedCommit {
-    pub sha: String,
-    pub parents: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -620,29 +614,8 @@ impl ForgejoClient {
             ),
             None,
         )?;
-        let invalid = || ForgejoError::new("invalid Forgejo response: compare has no commit list");
-        let commits = compare["commits"].as_array().ok_or_else(invalid)?;
-        // A list cut short could drop the oldest commit, the one built on the base.
-        if compare["total_commits"].as_u64() != Some(commits.len() as u64) {
-            return Err(ForgejoError::new(
-                "invalid Forgejo response: compare lists fewer commits than it counts",
-            ));
-        }
-        commits
-            .iter()
-            .map(|commit| {
-                let sha = commit["sha"].as_str().ok_or_else(invalid)?.to_string();
-                let parents = match &commit["parents"] {
-                    Value::Null => Vec::new(),
-                    Value::Array(parents) => parents
-                        .iter()
-                        .map(|p| p["sha"].as_str().map(str::to_string).ok_or_else(invalid))
-                        .collect::<ForgejoResult<_>>()?,
-                    _ => return Err(invalid()),
-                };
-                Ok(ComparedCommit { sha, parents })
-            })
-            .collect()
+        compared_commits(&compare)
+            .map_err(|error| ForgejoError::new(format!("invalid Forgejo response: {error}")))
     }
 
     /// Every review on a PR. Forgejo pages reviews before it hides other users' pending ones,
