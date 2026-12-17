@@ -11,9 +11,9 @@ use crate::external::{find_program, run_program_capture};
 use crate::invocation::Invocation;
 use crate::read_only;
 use crate::repo::{
-    command_word, detect_repo, detect_repo_by_own_host, expand_alias, gh_command_word, gh_hostname,
-    user_gh_aliases_unreadable, user_gh_config_dir, user_gh_hosts_unreadable, Checkout, GhHosts,
-    RepoRef,
+    command_position, command_word, detect_repo, detect_repo_by_own_host, expand_alias,
+    gh_command_word, gh_hostname, user_gh_aliases_unreadable, user_gh_config_dir,
+    user_gh_hosts_unreadable, Checkout, GhHosts, RepoRef,
 };
 use crate::trace;
 
@@ -431,7 +431,7 @@ fn route_by_target(
         .then(|| format!("{}/{}/{}", repo.host, repo.owner, repo.name));
     // gh reads any `GH_REPO` as the user's choice, so with this one a `gh secret` command would
     // skip the refusal it gives when several remotes are candidates (#353).
-    if detection.candidates > 1 && secret_takes_base_repo(invocation, words) {
+    if detection.candidates > 1 && secret_takes_base_repo(words) {
         return RouteDecision::refuse(AMBIGUOUS_SECRET_REPO, Some(repo));
     }
     RouteDecision {
@@ -460,7 +460,7 @@ const AMBIGUOUS_SECRET_REPO: &str =
 /// after `secret` counts, so an unclear call is refused rather than sent. `words` are read as
 /// pflag reads them, with every flag those commands take; a flag none of them takes makes gh fail
 /// before it reads or sends a secret.
-fn secret_takes_base_repo(invocation: &Invocation, words: &[String]) -> bool {
+fn secret_takes_base_repo(words: &[String]) -> bool {
     // Flags that take a value, with their shorthands: those of `set`, `list` and `delete`, and
     // the group's `-R`.
     const VALUED: &[(&str, Option<char>)] = &[
@@ -484,7 +484,13 @@ fn secret_takes_base_repo(invocation: &Invocation, words: &[String]) -> bool {
     ];
     // pflag's `strconv.ParseBool`; a value it rejects fails the call, so it counts as unset.
     let parse_bool = |value: &str| matches!(value, "1" | "t" | "T" | "TRUE" | "true" | "True");
-    if invocation.command != "secret" || invocation.positionals.is_empty() {
+    // The command as cobra finds it, past flags before it, which take the next word as a value
+    // at gh's root: `gh --no-repos-selected K secret set` is `secret set`.
+    let Some(at) = command_position(words).filter(|&at| words[at] == "secret") else {
+        return false;
+    };
+    // `gh secret` alone prints the group's help; any word after it may name a subcommand.
+    if !words[at + 1..].iter().any(|word| !word.starts_with('-')) {
         return false;
     }
     let (mut org, mut user, mut help) = (String::new(), false, false);
@@ -1821,7 +1827,7 @@ mod tests {
     fn secret_commands_take_the_base_repository_as_pflag_reads_their_flags() {
         let takes = |args: &[&str]| {
             let words = argv(args);
-            secret_takes_base_repo(&Invocation::parse(&words), &words)
+            secret_takes_base_repo(&words)
         };
         for args in [
             &["secret", "set", "K", "--body", "v"][..],
@@ -1838,7 +1844,15 @@ mod tests {
             &["secret", "set", "K", "--body", "-h"],
             &["secret", "set", "K", "-e", "-oacme"],
             &["secret", "set", "K", "--", "--org", "acme"],
-            &["-R", "x", "secret", "delete", "K"],
+            // cobra takes a word after an unknown root flag as its value, so this is `secret set`.
+            &[
+                "--no-repos-selected",
+                "DUMMY",
+                "secret",
+                "set",
+                "-f",
+                "x.env",
+            ],
             &["secret", "remove", "K"],
             &["secret", "list"],
             &["secret", "--app", "actions", "set", "K"],
