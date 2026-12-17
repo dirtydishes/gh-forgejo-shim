@@ -1,13 +1,14 @@
 //! Read-only Forgejo command handlers for managed `gh` invocations.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use fga_core::forgejo::{
-    named_like_a_ref, Branch, BranchSummary, CommitStatus, Protection, PullRequest, Review,
+    full_commit_id, head_holds_base, named_like_a_ref, Branch, BranchSummary, CommitStatus,
+    Protection, PullRequest, Review,
 };
 use fga_core::map::{self, MergeStateStatus, MergeableState, PullRequestState};
 use serde_json::{json, Value};
@@ -2653,13 +2654,7 @@ impl<'a> PullEnricher<'a> {
 
     /// Whether `branch` lives in this repository, so the compare can name it.
     fn holds_branch(&self, branch: &Branch) -> bool {
-        branch.repo.as_ref().is_some_and(|repo| {
-            repo.owner.login.eq_ignore_ascii_case(&self.repo.owner)
-                && repo
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(&self.repo.repo))
-        })
+        branch.lives_in(&self.repo.owner, &self.repo.repo)
     }
 
     /// The gateway's `Session::protection`: a repository admin reads the rule itself; anyone
@@ -2700,39 +2695,6 @@ impl<'a> PullEnricher<'a> {
             .insert(branch.to_string(), protection.clone());
         Ok(protection)
     }
-}
-
-/// Whether the head commit `head` holds the base commit `base`, from the compare's list of the
-/// head branch's own commits; `None` when the list isn't wholly about `head`. Forgejo builds the
-/// list in steps, so a branch that moves meanwhile can leave in it commits from another head or a
-/// later base. So `head` must be the list's tip, with no listed commit built on it, and every
-/// listed commit must be in its history, reached through listed parents; otherwise the answer
-/// would mix other commits with the ones whose checks were read. `head` then holds `base` when
-/// `base` is a listed commit's parent.
-fn head_holds_base(commits: &[ComparedCommit], head: &str, base: &str) -> Option<bool> {
-    let listed = |sha: &str| commits.iter().find(|c| c.sha == sha);
-    if listed(head).is_none() || commits.iter().any(|c| c.parents.iter().any(|p| p == head)) {
-        return None;
-    }
-    let mut reached = HashSet::new();
-    let mut next = vec![head];
-    while let Some(sha) = next.pop() {
-        if let Some(commit) = listed(sha).filter(|_| reached.insert(sha)) {
-            next.extend(commit.parents.iter().map(String::as_str));
-        }
-    }
-    if reached.len() != commits.len() {
-        return None;
-    }
-    Some(commits.iter().any(|c| c.parents.iter().any(|p| p == base)))
-}
-
-/// Whether `sha` is a whole SHA-1 or SHA-256 commit ID in the lowercase hex Forgejo writes.
-fn full_commit_id(sha: &str) -> bool {
-    matches!(sha.len(), 40 | 64)
-        && sha
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// gh's name for a merge state.

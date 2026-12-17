@@ -14,11 +14,13 @@ use tokio::sync::OnceCell;
 use url::Url;
 
 mod cache;
+mod compare;
 mod glob;
 mod reads;
 mod types;
 mod writes;
 use cache::SessionCache;
+pub use compare::*;
 pub use types::*;
 pub use writes::*;
 

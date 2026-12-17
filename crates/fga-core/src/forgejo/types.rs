@@ -97,6 +97,16 @@ impl Branch {
         !self.label.is_empty() && self.ref_name == self.label && !named_like_a_ref(&self.ref_name)
     }
 
+    /// Whether the branch lives in repository `owner/repo`, so a compare there can name it.
+    pub fn lives_in(&self, owner: &str, repo: &str) -> bool {
+        self.repo.as_ref().is_some_and(|r| {
+            r.owner.login.eq_ignore_ascii_case(owner)
+                && r.name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+        })
+    }
+
     pub fn label(&self) -> String {
         match &self.repo {
             Some(repo) => format!("{}:{}", repo.owner.login, self.name()),
