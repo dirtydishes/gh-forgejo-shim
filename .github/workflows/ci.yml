@@ -74,6 +74,9 @@ jobs:
       - name: Test the release notes script
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
 
+      - name: Test the upstream version lookup
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/upstream -p 'test_*.py' -v
+
       # Prints where a finding is, never its text.
       - name: Check committed captures for anything identifying
         run: python3 scripts/capture/leaks.py fixtures/clients

@@ -24,37 +24,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Retries each lookup five times, 30 seconds apart, before it fails the job.
       - name: Find the latest gh release and stable Forgejo image
         id: versions
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # GitHub's latest release skips drafts and prereleases.
-          gh_tag="$(gh api repos/cli/cli/releases/latest --jq .tag_name)"
-          gh_version="${gh_tag#v}"
-          # Forgejo's registry tags each stable release X.Y.Z; release candidates and rootless
-          # images carry a suffix.
-          token="$(curl -fsS 'https://codeberg.org/v2/token?service=container_registry&scope=repository:forgejo/forgejo:pull' | jq -er .token)"
-          forgejo_version="$(curl -fsS -H "Authorization: Bearer $token" \
-            'https://codeberg.org/v2/forgejo/forgejo/tags/list?n=10000' |
-            jq -r '.tags[]' | { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)"
-          [[ "$gh_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected gh tag: $gh_tag" >&2; exit 1; }
-          [ -n "$forgejo_version" ] || { echo 'no stable Forgejo tag found' >&2; exit 1; }
-          forgejo_image="codeberg.org/forgejo/forgejo:$forgejo_version"
-          docker pull -q "$forgejo_image" >/dev/null
-          forgejo_digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$forgejo_image")"
-          {
-            echo "E2E_GH_VERSION=$gh_version"
-            echo "E2E_FORGEJO_IMAGE=$forgejo_image"
-          } >> "$GITHUB_ENV"
-          {
-            echo '### Upstream versions under test'
-            echo
-            echo "- gh $gh_version"
-            echo "- Forgejo $forgejo_version, \`$forgejo_digest\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+        run: scripts/upstream/versions.sh
 
       - name: Run gh against the gateway and a real Forgejo
         run: scripts/e2e.sh
