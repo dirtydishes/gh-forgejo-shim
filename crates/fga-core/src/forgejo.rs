@@ -869,12 +869,25 @@ impl Session {
         .await
     }
 
+    /// The rule on `branch`, or `None` when it's unprotected or the caller can't find it.
     pub async fn protection(
         &self,
         owner: &str,
         repo: &str,
         branch: &str,
     ) -> Result<Option<Protection>, Error> {
+        Ok(self.rule(owner, repo, branch).await?.flatten())
+    }
+
+    /// The rule on `branch` as the caller can read it, `Some(None)` when the branch is unprotected.
+    /// `None` when the caller reads the branch's summary and the forge can't find the branch, or its
+    /// name can't go in a path: there is no rule to read, so whether one applies is unknown.
+    pub async fn rule(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Option<Option<Protection>>, Error> {
         // `/branch_protections` is admin-only (`routers/api/v1/api.go:864-872`) and unpaged. A token
         // limited to some repositories can't use admin rights even when the repository reports
         // them (`routers/api/v1/permissions/helpers.go:12-24`), so FORBIDDEN falls back too.
@@ -888,17 +901,17 @@ impl Session {
                 .get(&["repos", owner, repo, "branch_protections"], &[])
                 .await
             {
-                Ok(rules) => return Ok(Protection::for_branch(rules, branch)),
+                Ok(rules) => return Ok(Some(Protection::for_branch(rules, branch))),
                 Err(Error::Forbidden) => {}
                 Err(Error::MissingScope(scope)) => self.hidden(&scope),
                 Err(e) => return Err(e),
             }
         }
         // Everyone else gets the branch's summary of its effective rule.
-        let Some(summary) = self.branch_summary(owner, repo, branch).await? else {
-            return Ok(None);
-        };
-        Ok(summary.protection())
+        Ok(self
+            .branch_summary(owner, repo, branch)
+            .await?
+            .map(BranchSummary::protection))
     }
 
     /// The branch's summary for the caller, or `None` if it doesn't exist. The route's `*` takes the
