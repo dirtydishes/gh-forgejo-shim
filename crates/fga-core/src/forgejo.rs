@@ -918,27 +918,29 @@ impl Session {
         }
     }
 
-    pub async fn behind(
+    /// The commits on branch `head` that branch `base` lacks, each with its parents: the compare
+    /// `base...head`, both branches in `owner/repo`. Forgejo looks a name up as a branch before a
+    /// tag or commit (`routers/api/v1/repo/pull.go` `parseCompareInfo`), so naming branches rather
+    /// than SHAs keeps a branch or tag named like a SHA out of it. The route takes the branches'
+    /// slashes literally. `None` when Forgejo can't compare them (a branch is gone, or a name can't
+    /// go in a path) or lists fewer commits than it counts.
+    pub async fn branch_commits(
         &self,
         owner: &str,
         repo: &str,
         base: &str,
         head: &str,
-    ) -> Result<bool, Error> {
-        // Forgejo 15's compare has no behind_by (`modules/structs/repo_compare.go`). Reverse the
-        // comparison to count base commits absent from the head.
-        match self
-            .get::<serde_json::Value>(
-                &["repos", owner, repo, "compare", &format!("{head}...{base}")],
-                &[],
-            )
-            .await
-        {
-            Ok(reverse) => reverse["total_commits"]
-                .as_u64()
-                .map(|n| n > 0)
-                .ok_or(Error::Upstream),
-            Err(Error::NotFound) => Ok(false),
+    ) -> Result<Option<Vec<ComparedCommit>>, Error> {
+        let range = format!("{base}...{head}");
+        let mut segments = vec!["repos", owner, repo, "compare"];
+        segments.extend(range.split('/'));
+        let query = [
+            ("files", "false".to_string()),
+            ("verification", "false".to_string()),
+        ];
+        match self.get::<serde_json::Value>(&segments, &query).await {
+            Ok(compare) => Ok(compared_commits(&compare).ok()),
+            Err(Error::NotFound) => Ok(None),
             Err(e) => Err(e),
         }
     }

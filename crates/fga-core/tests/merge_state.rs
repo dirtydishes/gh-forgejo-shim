@@ -39,6 +39,8 @@ fn compare(commits: &[(&str, &[&str])]) -> Value {
 #[derive(Clone)]
 struct Forge {
     admin: bool,
+    /// The owner of the head's repository: `e2e` unless the PR comes from a fork.
+    head_owner: &'static str,
     base_ref: &'static str,
     base_sha: &'static str,
     /// The head's own statuses, read by SHA.
@@ -61,6 +63,7 @@ impl Default for Forge {
     fn default() -> Self {
         Self {
             admin: true,
+            head_owner: "e2e",
             base_ref: "main",
             base_sha: BASE,
             statuses: status("success"),
@@ -77,6 +80,9 @@ impl Default for Forge {
 impl Forge {
     fn answer(&self, path: &str) -> Response {
         let repo = json!({"name":"oracle","owner":user()});
+        let mut head_owner = user();
+        head_owner["login"] = json!(self.head_owner);
+        let head_repo = json!({"name":"oracle","owner":head_owner});
         let found = |value: &Option<Value>| match value {
             Some(value) => Json(value.clone()).into_response(),
             None => StatusCode::NOT_FOUND.into_response(),
@@ -97,7 +103,7 @@ impl Forge {
             .into_response(),
             "/pulls/1" => Json(json!({"number":1,"title":"t","state":"open","merged":false,
                 "draft":false,"mergeable":true,"html_url":"https://forge.test/e2e/oracle/pulls/1",
-                "head":{"label":"feature","ref":"feature","sha":HEAD,"repo":repo},
+                "head":{"label":"feature","ref":"feature","sha":HEAD,"repo":head_repo},
                 "base":{"label":self.base_ref,"ref":self.base_ref,"sha":self.base_sha,"repo":repo},
                 "user":user(),"merged_at":null}))
             .into_response(),
@@ -185,6 +191,64 @@ async fn a_branch_named_like_the_head_sha_never_stands_in_its_statuses() {
         !seen.iter().any(|path| path.contains("/commits/")),
         "{seen:?}"
     );
+}
+
+/// A compare of the PR's SHAs would compare branches named like them instead.
+#[tokio::test]
+async fn a_branch_named_like_a_sha_never_hides_an_outdated_head() {
+    let (state, seen) = merge_state(Forge {
+        branch_compare: Some(compare(&[(HEAD, &[OLDER])])),
+        ..Forge::default()
+    })
+    .await;
+    assert_eq!(state, "BEHIND");
+    assert!(
+        seen.contains(&"/api/v1/repos/e2e/oracle/compare/main...feature".to_string()),
+        "{seen:?}"
+    );
+}
+
+/// The compare names branches, which may have moved since the PR was read; a list whose tip isn't
+/// the head whose checks were read says nothing about that head.
+#[tokio::test]
+async fn a_compare_about_another_head_reads_unknown() {
+    let moved = Forge {
+        branch_compare: Some(compare(&[(LATER, &[HEAD]), (HEAD, &[BASE])])),
+        ..Forge::default()
+    };
+    assert_eq!(merge_state(moved).await.0, "UNKNOWN");
+}
+
+#[tokio::test]
+async fn a_compare_the_forge_cant_make_reads_unknown() {
+    let refused = Forge {
+        branch_compare: None,
+        shadow_compare: None,
+        ..Forge::default()
+    };
+    assert_eq!(merge_state(refused).await.0, "UNKNOWN");
+}
+
+/// A list cut short could drop the commit built on the base.
+#[tokio::test]
+async fn a_compare_listing_fewer_commits_than_it_counts_reads_unknown() {
+    let mut cut = compare(&[(HEAD, &[OLDER])]);
+    cut["total_commits"] = json!(2);
+    let cut = Forge {
+        branch_compare: Some(cut),
+        ..Forge::default()
+    };
+    assert_eq!(merge_state(cut).await.0, "UNKNOWN");
+}
+
+/// A fork's head branch isn't in the base repository, so the compare can't name it.
+#[tokio::test]
+async fn a_head_from_a_fork_reads_unknown_under_an_outdated_branch_rule() {
+    let fork = Forge {
+        head_owner: "fork",
+        ..Forge::default()
+    };
+    assert_eq!(merge_state(fork).await.0, "UNKNOWN");
 }
 
 /// Forgejo reports a deleted base branch with an empty SHA until it closes the PR; an admin's

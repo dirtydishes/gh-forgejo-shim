@@ -151,9 +151,14 @@ merged → `UNKNOWN`):
 3. ~~`isDraft` → `DRAFT`~~. **Removed in v1:** the GitHub twin reports `CLEAN` for a clean draft
    (`fixtures/oracle/probe-4.stdout`). Drafts follow the remaining steps, and because their `mergeable`
    is UNKNOWN (§2) they resolve to `UNKNOWN` at step 1.
-4. Protection `block_on_outdated_branch` and the head doesn't contain the base → `BEHIND`. Forgejo 15's Compare has no
-   `behind_by`, so use the reverse comparison `GET repos/{o}/{r}/compare/{head}...{base}` and check that
-   `total_commits > 0` (v1, G2a evidence). Skip the check if the endpoint is missing.
+4. Protection `block_on_outdated_branch` and the head doesn't contain the base → `BEHIND`. Forgejo 15's
+   compare has no `behind_by`, so compare the branches by name, `GET repos/{o}/{r}/compare/{base}...{head}`,
+   and read `BEHIND` unless the PR's base SHA is a parent of one of the listed commits. Names, not SHAs:
+   Forgejo resolves each end as a branch, then a tag, then a commit (`parseCompareInfo`), so a branch
+   named like a SHA would replace it. The list must also be wholly about the PR's head SHA, the commit
+   whose checks were read: that SHA is its tip and every listed commit is in its history; otherwise
+   the branches moved and the answer is `UNKNOWN`. So is a compare Forgejo can't make, a list
+   shorter than its count, a head branch that's gone or in a fork, and a base named like a ref.
 5. Protection requirements unmet → `BLOCKED`. That means either `reviewDecision` ∈
    {REVIEW_REQUIRED, CHANGES_REQUESTED}, or required status contexts that are missing, pending or
    failing.
