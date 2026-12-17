@@ -115,7 +115,7 @@ fn forge_full(
             }),
         )
         .route(
-            "/api/v1/repos/e2e/oracle/commits/abc/statuses",
+            "/api/v1/repos/e2e/oracle/statuses/{sha}",
             get(|| async {
                 Json(json!([{"id":1,"context":"ci","status":"pending","target_url":"","description":"",
                     "created_at":"2026-11-01T00:00:00Z","updated_at":"2026-11-01T00:00:00Z"}]))
@@ -186,7 +186,11 @@ const VIEWER_CAN: &str = r#"{repository(owner:"e2e",name:"oracle"){pullRequest(n
 /// the PR can't merge yet.
 #[tokio::test]
 async fn viewer_can_follows_permission_state_and_merge_readiness() {
-    let writer = query(forge(true, "other", "open"), VIEWER_CAN).await;
+    // The merge state trusts only the full commit IDs Forgejo reports.
+    let mut open = pull("other", "open");
+    open["head"]["sha"] = json!("abc0000000000000000000000000000000000000");
+    open["base"]["sha"] = json!("def0000000000000000000000000000000000000");
+    let writer = query(forge_with(true, open, false), VIEWER_CAN).await;
     assert_eq!(
         writer,
         json!({"viewerCanUpdate":true,"viewerCanClose":true,"viewerCanReopen":false,

@@ -59,9 +59,15 @@ and an unknown commit answers 200 with no statuses (pending, no check runs) wher
 Forgejo lists statuses for an unresolved ref as empty. Claude desktop sends full head SHAs.
 
 Forgejo has commit statuses only. Reads return the state in the field **`status`**, while POSTs send
-`state`. (`GET repos/{o}/{r}/commits/{sha}/statuses`; states `pending`,
+`state`. (`GET repos/{o}/{r}/statuses/{sha}`; states `pending`,
 `success`, `error`, `failure`, `warning`). Forgejo Actions jobs report through them, with context
 `"<workflow> / <job> (<event>)"` and `target_url` pointing to the Actions run.
+
+The gateway reads `statuses/{sha}`, never `commits/{ref}/statuses`. Forgejo resolves the latter's
+`{ref}` as a branch, then a tag, then a commit (`routers/api/v1/utils/git.go` `ResolveRefOrSha`),
+so a branch pushed under a PR's head SHA would answer with another commit's statuses. The former
+takes a full commit ID as given and resolves anything else as git does, so REST callers can still
+name a branch.
 
 - **Decision: Actions statuses become `CheckRun`; everything else becomes `StatusContext`.** gh, ChatGPT
   and Claude render CheckRuns with workflow and event information. Identify an Actions status by its
@@ -140,6 +146,8 @@ merged → `UNKNOWN`):
 
 1. `mergeable == UNKNOWN` → `UNKNOWN`.
 2. `mergeable == CONFLICTING` → `DIRTY`.
+2a. The head or base SHA isn't a full commit ID → `UNKNOWN`. Forgejo looks anything shorter up as
+   a name, and gives a deleted base branch an empty SHA until it closes the PR.
 3. ~~`isDraft` → `DRAFT`~~. **Removed in v1:** the GitHub twin reports `CLEAN` for a clean draft
    (`fixtures/oracle/probe-4.stdout`). Drafts follow the remaining steps, and because their `mergeable`
    is UNKNOWN (§2) they resolve to `UNKNOWN` at step 1.

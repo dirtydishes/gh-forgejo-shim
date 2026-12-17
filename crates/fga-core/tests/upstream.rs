@@ -106,6 +106,9 @@ async fn memo_pr(axum::extract::State(hits): axum::extract::State<Counters>) -> 
     hits.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut p = pr(1, "e2e", "s/pass");
     p["mergeable"] = json!(true);
+    // The merge state trusts only the full commit IDs Forgejo reports.
+    p["head"]["sha"] = json!(MEMO_HEAD);
+    p["base"]["sha"] = json!("def0000000000000000000000000000000000000");
     Json(p)
 }
 fn pull_commit(sha: &str) -> Value {
@@ -114,8 +117,10 @@ fn pull_commit(sha: &str) -> Value {
     json!({"sha":sha,"author":user(),"commit":{"message":sha,"author":author,"committer":author}})
 }
 
+const MEMO_HEAD: &str = "abc0000000000000000000000000000000000000";
+
 async fn memo_commits() -> Json<Value> {
-    Json(json!([pull_commit("abc")]))
+    Json(json!([pull_commit(MEMO_HEAD)]))
 }
 async fn memo_statuses(axum::extract::State(hits): axum::extract::State<Counters>) -> Json<Value> {
     hits.statuses
@@ -146,7 +151,7 @@ async fn caches_identity_per_token_but_keeps_request_data_fresh_and_coalesces_al
             get(memo_commits),
         )
         .route(
-            "/api/v1/repos/e2e/oracle/commits/abc/statuses",
+            "/api/v1/repos/e2e/oracle/statuses/{sha}",
             get(memo_statuses),
         )
         .route(
@@ -259,7 +264,7 @@ async fn caches_identity_per_token_but_keeps_request_data_fresh_and_coalesces_al
         }
     }
     two.pull_request("e2e", "oracle", 1).await.unwrap();
-    two.statuses("e2e", "oracle", "abc").await.unwrap();
+    two.statuses("e2e", "oracle", MEMO_HEAD).await.unwrap();
     assert_eq!(
         counts.pulls.load(Ordering::SeqCst),
         2,
@@ -344,7 +349,7 @@ async fn pr_commits_are_oldest_first_so_last_one_is_the_head() {
             }),
         )
         .route(
-            "/api/v1/repos/e2e/oracle/commits/{sha}/statuses",
+            "/api/v1/repos/e2e/oracle/statuses/{sha}",
             get(|axum::extract::Path(sha): axum::extract::Path<String>| async move {
                 let state = if sha == "head" { "success" } else { "failure" };
                 Json(json!([{"id":1,"context":"ci","status":state,"target_url":"","description":"",
@@ -502,7 +507,7 @@ async fn unpaged_endpoints_are_read_once_and_paging_is_bounded() {
             }),
         )
         .route(
-            "/api/v1/repos/e2e/oracle/commits/abc/statuses",
+            "/api/v1/repos/e2e/oracle/statuses/abc",
             get({
                 let hits = status_hits.clone();
                 move || async move {
@@ -513,7 +518,7 @@ async fn unpaged_endpoints_are_read_once_and_paging_is_bounded() {
         )
         // Forgejo's links mark the last page even when it is full.
         .route(
-            "/api/v1/repos/e2e/oracle/commits/full/statuses",
+            "/api/v1/repos/e2e/oracle/statuses/full",
             get(|Query(query): Query<HashMap<String, String>>| async move {
                 let page: i64 = query["page"].parse().unwrap();
                 let rel = if page < 200 { "next" } else { "prev" };
@@ -618,7 +623,7 @@ async fn non_admins_read_protection_from_the_branch_and_team_requests_parse() {
                 }),
             )
             .route(
-                "/api/v1/repos/e2e/oracle/commits/abc/statuses",
+                "/api/v1/repos/e2e/oracle/statuses/abc",
                 get(|| async { Json(json!([])) }),
             )
             .route(

@@ -766,13 +766,18 @@ impl Session {
             .map_err(|_| MediaBytesError::Transient)?
     }
 
+    /// Every status on commit `sha`. Forgejo takes a full commit ID here as given, where
+    /// `commits/{ref}/statuses` would first look for a branch or tag of that name
+    /// (`routers/api/v1/repo/status.go`, `routers/api/v1/utils/git.go`), so a branch pushed under a
+    /// PR's head SHA can't stand in its statuses. Anything else, such as a branch name a REST
+    /// caller sends, Forgejo still resolves as git would.
     pub async fn statuses(
         &self,
         owner: &str,
         repo: &str,
         sha: &str,
     ) -> Result<Vec<CommitStatus>, Error> {
-        self.pages(&["repos", owner, repo, "commits", sha, "statuses"], &[])
+        self.pages(&["repos", owner, repo, "statuses", sha], &[])
             .await
     }
 
