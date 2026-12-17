@@ -513,21 +513,9 @@ impl ForgejoClient {
         Ok(list_of_objects(statuses))
     }
 
-    /// Check mapping needs the full history, including contexts beyond page one.
-    pub fn list_check_statuses(
-        &self,
-        repo: &RepoRef,
-        sha: &str,
-    ) -> ForgejoResult<Vec<CommitStatus>> {
-        self.get_pages(format!(
-            "{}/commits/{}/statuses",
-            self.repo_api_base_url(repo)?,
-            path_segment(sha)?
-        ))
-    }
-
-    /// Every status on one commit, named by its full ID. Unlike `commits/{ref}/statuses`, this
-    /// route never resolves a branch or tag whose name looks like the SHA.
+    /// Every status on one commit, named by its full ID, across every page, since check mapping
+    /// needs contexts beyond page one. Unlike `commits/{ref}/statuses`, this route never resolves
+    /// a branch or tag whose name looks like the SHA.
     pub fn list_statuses_by_sha(
         &self,
         repo: &RepoRef,
@@ -1421,7 +1409,7 @@ mod tests {
             );
         }
         let error = client
-            .list_check_statuses(&RepoRef::new("git.example.com", "o", "r"), "..")
+            .list_statuses_by_sha(&RepoRef::new("git.example.com", "o", "r"), "..")
             .err()
             .ok_or("a `..` commit was sent")?;
         assert!(error.message().contains("\"..\" can't be part"), "{error}");
@@ -1616,7 +1604,7 @@ mod tests {
         ])?;
         let client = ForgejoClient::new(None).with_scheme("http");
         let repo = RepoRef::new(host, "owner", "repo");
-        let statuses = client.list_check_statuses(&repo, "abc 123")?;
+        let statuses = client.list_statuses_by_sha(&repo, "abc 123")?;
         let requests = finish_fake_server(handle)?;
         assert_eq!(statuses.iter().map(|s| s.id).collect::<Vec<_>>(), [2, 1]);
         assert!(matches!(
@@ -1624,7 +1612,13 @@ mod tests {
             fga_core::forgejo::CommitStatusState::Pending
         ));
         for (index, request) in requests.iter().enumerate() {
-            assert_eq!(request.request_line, format!("GET /api/v1/repos/owner/repo/commits/abc%20123/statuses?page={}&limit=50 HTTP/1.1", index + 1));
+            assert_eq!(
+                request.request_line,
+                format!(
+                    "GET /api/v1/repos/owner/repo/statuses/abc%20123?page={}&limit=50 HTTP/1.1",
+                    index + 1
+                )
+            );
         }
         Ok(())
     }
@@ -1713,7 +1707,7 @@ mod tests {
         let client = ForgejoClient::new(None).with_scheme("http");
         let repo = RepoRef::new(host, "owner", "repo");
         let error = client
-            .list_check_statuses(&repo, "abc")
+            .list_statuses_by_sha(&repo, "abc")
             .expect_err("invalid DTO");
         finish_fake_server(handle)?;
         assert!(error.message().contains("invalid Forgejo response"));
