@@ -88,12 +88,12 @@ class VersionsTest(unittest.TestCase):
         path.write_text(text)
         path.chmod(0o755)
 
-    def run_script(self, **fail):
+    def run_script(self, token=REGISTRY_TOKEN, **fail):
         env = {
             "PATH": f"{self.stubs}:{os.environ['PATH']}",
             "HOME": str(self.tmp),
             "GH_TOKEN": GH_TOKEN,
-            "REGISTRY_TOKEN_VALUE": REGISTRY_TOKEN,
+            "REGISTRY_TOKEN_VALUE": token,
             "GITHUB_ENV": str(self.env_file),
             "GITHUB_STEP_SUMMARY": str(self.summary),
         }
@@ -165,6 +165,18 @@ class VersionsTest(unittest.TestCase):
         self.assert_found_versions(result)
         self.assertNotIn("partial", self.env_file.read_text())
         self.assertNotIn("partial", self.summary.read_text())
+
+    def test_invalid_tokens_never_reach_logs_or_headers(self):
+        for token in (r"first\nsecret-tail\n::notice::injected", r"secret-tail\r",
+                      r"secret-tail\u0000", 'secret-tail"} {"token":"second', ""):
+            with self.subTest(token=token):
+                self.setUp()
+                result = self.run_script(token=token)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.calls("TAGS"), 0)
+                self.assertNotIn("secret-tail", result.stdout + result.stderr)
+                self.assertNotIn("::add-mask::", result.stdout)
+                self.assertEqual(self.env_file.read_text(), "")
 
     def test_tokens_stay_out_of_arguments_and_logs(self):
         for fail in ({}, {"TAGS": 99}, {"PULL": 99}):

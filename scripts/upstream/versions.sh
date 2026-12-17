@@ -40,7 +40,9 @@ latest_gh_tag() {
 
 registry_token() {
   curl -fsS "$registry/token?service=container_registry&scope=repository:forgejo/forgejo:pull" |
-    jq -er .token
+    # Validate one RFC 6750 bearer token before Bash can strip NULs or trailing newlines.
+    jq -ser 'select(length == 1) | .[0].token | strings |
+      select(test("^[A-Za-z0-9._~+/-]+=*\\z"))' 2>/dev/null
 }
 
 # The header goes in on stdin, so the token never appears in a process listing.
