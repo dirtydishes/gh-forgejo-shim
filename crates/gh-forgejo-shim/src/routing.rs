@@ -528,7 +528,8 @@ fn secret_takes_base_repo(words: &[String]) -> bool {
             // pflag reads `-uoacme` as `-u -o acme`, and `-u=false` as `--user=false`.
             for (at, short) in cluster.char_indices() {
                 let after = &cluster[at + short.len_utf8()..];
-                let attached = after.strip_prefix('=');
+                // pflag takes `-x=v` as `v`, but a lone `-x=` as the value `=`.
+                let attached = after.strip_prefix('=').filter(|value| !value.is_empty());
                 if let Some((name, _)) = VALUED.iter().find(|(_, flag)| *flag == Some(short)) {
                     let value = match attached {
                         Some(value) => Some(value),
@@ -1887,6 +1888,8 @@ mod tests {
             &["secret", "set", "K", "--org=acme"],
             &["secret", "set", "K", "-oacme"],
             &["secret", "set", "K", "-o=acme"],
+            // pflag reads a lone `=` after a shorthand as the value itself (opus-r2#2).
+            &["secret", "set", "K", "-o="],
             &["secret", "set", "K", "-uo", "acme"],
             &["secret", "set", "K", "-u"],
             &["secret", "set", "K", "--user"],
