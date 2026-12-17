@@ -447,7 +447,7 @@ pub async fn create_pull(
     };
     // Forgejo selects a fork by owner, not by the base repository's name.
     // Read the base's forks rather than following a redirect from a guessed name.
-    let fork;
+    let source_name;
     let (user, repo) = if let Some(user) = head_owner.filter(|_| !same_repository) {
         #[derive(Deserialize)]
         struct ForkOwner {
@@ -462,21 +462,30 @@ pub async fn create_pull(
             Ok(forks) => forks,
             Err(error) => return rest_error(error),
         };
+        // Forgejo also accepts a pull from the upstream repository into its fork.
         let Some(found) = forks
             .into_iter()
             .find(|f| f.owner.login.eq_ignore_ascii_case(user))
+            .map(|f| f.name)
+            .or_else(|| {
+                repository
+                    .parent
+                    .as_ref()
+                    .filter(|p| p.owner.login.eq_ignore_ascii_case(user))
+                    .map(|p| p.name.clone())
+            })
         else {
             return invalid("head");
         };
-        fork = found;
+        source_name = found;
         if new
             .head_repo
             .as_deref()
-            .is_some_and(|r| !r.eq_ignore_ascii_case(&fork.name))
+            .is_some_and(|r| !r.eq_ignore_ascii_case(&source_name))
         {
             return invalid("head_repo");
         }
-        (user, fork.name.as_str())
+        (user, source_name.as_str())
     } else {
         (owner.as_str(), name.as_str())
     };

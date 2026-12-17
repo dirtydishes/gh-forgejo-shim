@@ -102,7 +102,16 @@ async fn start(prefixes: WipPrefixes, media: bool) -> (String, Arc<Mutex<Recorde
         .route("/api/v1/user", get(|| async { Json(user("e2e")) }))
         .route(
             "/api/v1/repos/o/r",
-            get(|| async { Json(repository("r", false)) }),
+            get(|| async {
+                let mut base = repository("r", false);
+                let mut parent = repository("original", false);
+                parent["id"] = json!(3);
+                parent["owner"] = user("up");
+                parent["full_name"] = json!("up/original");
+                base["fork"] = json!(true);
+                base["parent"] = parent;
+                Json(base)
+            }),
         )
         .route(
             "/api/v1/repos/o/archived",
@@ -123,15 +132,9 @@ async fn start(prefixes: WipPrefixes, media: bool) -> (String, Arc<Mutex<Recorde
                 _ => Json(commit(branch_sha(&rev).unwrap_or(HEAD))).into_response(),
             }
         }))
-        .route("/api/v1/repos/renamed/r", get(|| async {
-            (StatusCode::TEMPORARY_REDIRECT, [("location", "/api/v1/repos/renamed/new-name")])
-        }))
         .route("/api/v1/repos/o/r/forks", get(|| async {
             Json(json!([{"owner":{"login":"fork"},"name":"r"},
                 {"owner":{"login":"renamed"},"name":"new-name"}]))
-        }))
-        .route("/api/v1/repos/renamed/new-name/git/commits/{rev}", get(|Path(rev): Path<String>| async move {
-            Json(commit(branch_sha(&rev).unwrap_or(HEAD)))
         }))
         .route("/api/v1/repos/{user}/{repo}/branches/{*branch}", get(move |Path((_, _, branch)): Path<(String,String,String)>| async move {
             let sha = match branch.as_str() {
@@ -686,4 +689,30 @@ async fn branch_tips_win_over_same_named_tags() {
         );
     }
     assert_eq!(recorded.lock().unwrap().creates.len(), 2);
+}
+
+#[tokio::test]
+async fn a_fork_accepts_its_parent_as_head_only_for_the_right_repository() {
+    let (gateway, recorded) = start(WipPrefixes::default(), false).await;
+    let mut request = t3_request("up:feature");
+    request["head_repo"] = json!("unrelated");
+    assert_eq!(create(&gateway, "r", request.clone()).await.status, 422);
+    assert_eq!(
+        create(&gateway, "r", t3_request("up:main")).await.status,
+        422
+    );
+    assert!(recorded.lock().unwrap().creates.is_empty());
+    request["head_repo"] = json!("original");
+    assert_eq!(create(&gateway, "r", request).await.status, 201);
+    let writes = recorded.lock().unwrap();
+    assert_eq!(writes.creates.len(), 1);
+    assert_eq!(writes.creates[0]["head"], "up:feature");
+}
+
+#[tokio::test]
+async fn t3_can_open_a_pull_from_upstream_without_a_repository_hint() {
+    let (gateway, recorded) = start(WipPrefixes::default(), false).await;
+    let reply = create(&gateway, "r", t3_request("up:feature")).await;
+    assert_eq!(reply.status, 201);
+    assert_eq!(recorded.lock().unwrap().creates.len(), 1);
 }
