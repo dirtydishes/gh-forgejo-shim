@@ -414,7 +414,7 @@ pub(crate) fn shell_split(text: &str) -> Option<Vec<String>> {
 /// word as its value, except `--help` and `--version`, gh's root flags that take none. gh's root
 /// has no short flags, so `-h` takes a value too. A value-taking flag with at most one word after
 /// it ends the search, as does `--`.
-fn command_position(words: &[String]) -> Option<usize> {
+pub fn command_position(words: &[String]) -> Option<usize> {
     let mut pos = 0;
     while pos < words.len() {
         let word = words[pos].as_str();

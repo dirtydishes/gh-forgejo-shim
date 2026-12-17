@@ -2619,6 +2619,15 @@ fn a_forge_ssh_sends_elsewhere_refuses_an_ambiguous_secret_target() {
             &["secret", "remove", "DUMMY", "--env", "prod"],
             &["secret", "list"],
             &["secret", "ls", "-e", "prod"],
+            // A flag before the command takes the next word as its value, as cobra reads it.
+            &[
+                "--no-repos-selected",
+                "DUMMY",
+                "secret",
+                "set",
+                "-f",
+                "dummy.env",
+            ],
         ] {
             renamed.refused(args, &[], AMBIGUOUS);
         }
