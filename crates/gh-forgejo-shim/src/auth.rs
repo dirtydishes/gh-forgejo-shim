@@ -216,7 +216,10 @@ pub(crate) fn validate_token_with(
     let client =
         crate::forgejo::ForgejoClient::for_host(host, Some(token.to_string()), config, env)?
             .with_timeout(Duration::from_secs(10));
-    let value = client.get_current_user(&normalize_host(host))?;
+    let host = normalize_host(host);
+    let value = client
+        .get_current_user(&host)
+        .map_err(|error| failed_check(&host, error))?;
     let object = value
         .as_object()
         .ok_or_else(|| ShimError::new("Forgejo API returned unexpected user data"))?;
@@ -231,6 +234,40 @@ pub(crate) fn validate_token_with(
         }
     }
     Ok(None)
+}
+
+/// Why the token check failed, in the shim's own words. Forgejo's answer is left out: it can quote
+/// the token back, and a refused token is often a real one with a typo in it.
+fn failed_check(host: &str, error: crate::forgejo::ForgejoError) -> ShimError {
+    let Some(status) = error.status() else {
+        return error.into();
+    };
+    let why = match status {
+        401 => format!(
+            "Forgejo refused the token for {host} (HTTP 401): check that you copied all of it and \
+             that it hasn't expired or been revoked"
+        ),
+        // Forgejo answers 403 for a token without read:user and for an account it won't let in;
+        // only its own words, left out, say which. Logging in needs no write scope.
+        403 => format!(
+            "Forgejo refused the token for {host} (HTTP 403): check that it has the read:user \
+             scope and that its account may sign in"
+        ),
+        300..=399 => format!(
+            "Forgejo for {host} answered the token check with HTTP {status}, a redirect that the \
+             shim didn't follow: check that the host's api_url points to Forgejo"
+        ),
+        404 => format!(
+            "Forgejo for {host} answered the token check with HTTP 404: check that the host's \
+             api_url points to Forgejo"
+        ),
+        500..=599 => format!(
+            "Forgejo for {host} answered the token check with HTTP {status}, a server error: try \
+             again later"
+        ),
+        _ => format!("Forgejo for {host} answered the token check with HTTP {status}"),
+    };
+    ShimError::new(format!("{why}. Nothing was saved."))
 }
 
 fn read_file_token(host: &str, home: Option<&Path>) -> Option<String> {
@@ -547,6 +584,48 @@ mod tests {
     use super::*;
 
     static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+    /// Stands in for whatever Forgejo answered; no failed check may repeat it.
+    const ANSWER: &str = "token 5ca1ab1e0ddba11c0ffee5eed5a1ad5ca1e5d0c5 \u{1b}[2J";
+
+    #[test]
+    fn a_failed_check_never_repeats_the_answer() {
+        for status in [301, 302, 307, 400, 401, 403, 404, 422, 429, 500, 502, 503] {
+            let error = failed_check(
+                "forge.test",
+                crate::forgejo::ForgejoError::http(status, ANSWER),
+            );
+            let message = error.to_string();
+            assert!(!message.contains("5ca1ab1e"), "{status}: {message}");
+            assert!(!message.contains('\u{1b}'), "{status}: {message}");
+            assert!(message.contains(&format!("HTTP {status}")), "{message}");
+            assert!(message.ends_with("Nothing was saved."), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_403_names_read_user_and_the_account_but_no_write_scope() {
+        let message = failed_check(
+            "forge.test",
+            crate::forgejo::ForgejoError::http(403, ANSWER),
+        )
+        .to_string();
+        assert_eq!(
+            message,
+            "Forgejo refused the token for forge.test (HTTP 403): check that it has the \
+             read:user scope and that its account may sign in. Nothing was saved."
+        );
+        assert!(!message.contains("write:"), "{message}");
+    }
+
+    #[test]
+    fn a_check_that_got_no_answer_keeps_its_own_words() {
+        let error = crate::forgejo::ForgejoError::new("Forgejo API request failed: timed out");
+        assert_eq!(
+            failed_check("forge.test", error).to_string(),
+            "Forgejo API request failed: timed out"
+        );
+    }
 
     #[test]
     fn env_token_precedence() {

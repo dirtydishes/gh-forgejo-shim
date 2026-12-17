@@ -33,7 +33,7 @@ impl ForgejoError {
         }
     }
 
-    /// The API's refusal with HTTP `status`.
+    /// The API's refusal with HTTP `status`, or a redirect the client didn't follow.
     pub fn http(status: u16, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -45,7 +45,7 @@ impl ForgejoError {
         &self.message
     }
 
-    /// The HTTP status the API refused the request with, if it answered at all.
+    /// The HTTP status the API refused or redirected the request with, if it answered at all.
     pub fn status(&self) -> Option<u16> {
         self.status
     }
@@ -911,10 +911,13 @@ impl ForgejoClient {
                 .and_then(|location| response.url().join(location).ok())
                 .map(|target| format!(" to {}", target.origin().ascii_serialization()))
                 .unwrap_or_default();
-            return Err(ForgejoError::new(format!(
-                "Forgejo API answered HTTP {} with a redirect{target} that the shim didn't follow: it follows only a renamed repository's redirect within the API, up to 10 in a row",
-                status.as_u16()
-            )));
+            return Err(ForgejoError::http(
+                status.as_u16(),
+                format!(
+                    "Forgejo API answered HTTP {} with a redirect{target} that the shim didn't follow: it follows only a renamed repository's redirect within the API, up to 10 in a row",
+                    status.as_u16()
+                ),
+            ));
         }
         let response_data = response
             .bytes()
