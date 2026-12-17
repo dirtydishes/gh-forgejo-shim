@@ -2631,6 +2631,11 @@ fn a_forge_ssh_sends_elsewhere_refuses_an_ambiguous_secret_target() {
         ] {
             renamed.refused(args, &[], AMBIGUOUS);
         }
+        // An empty repo flag still counts as given for gh, which then skips its check.
+        renamed.ran(
+            &["secret", "set", "DUMMY", "--body", "dummy-value", "--repo="],
+            &[],
+        );
         // The user's own choice still decides, as for gh, and the wrapper leaves it alone.
         let report = renamed.ran(
             &[
