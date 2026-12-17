@@ -4564,6 +4564,51 @@ mod tests {
     }
 
     #[test]
+    fn pr_view_reports_unknown_for_a_deleted_head_under_an_outdated_branch_rule() {
+        let mut pull = forgejo_pull(true);
+        pull["head"]["ref"] = json!("refs/pull/8/head");
+        let client = as_admin(FakeApi {
+            pulls: vec![pull],
+            check_statuses: vec![check_status("success")],
+            protection: main_rule(Protection {
+                block_on_outdated_branch: true,
+                ..Protection::default()
+            }),
+            ..FakeApi::default()
+        });
+
+        assert_eq!(merge_state_of(&client), "UNKNOWN");
+        assert!(client.merge_reads.borrow().is_empty());
+    }
+
+    #[test]
+    fn pr_view_settles_a_base_branch_named_like_a_ref_by_sha() {
+        // `heads/main` names no commit in the behind check, which reads the PR's SHAs.
+        for (behind, expected) in [(true, "BEHIND"), (false, "CLEAN")] {
+            let mut pull = forgejo_pull(true);
+            pull["base"]["ref"] = json!("heads/main");
+            pull["base"]["label"] = json!("heads/main");
+            let client = as_admin(FakeApi {
+                pulls: vec![pull],
+                check_statuses: vec![check_status("success")],
+                protection: Some(Protection {
+                    rule_name: "heads/main".to_string(),
+                    block_on_outdated_branch: true,
+                    ..Protection::default()
+                }),
+                behind,
+                ..FakeApi::default()
+            });
+
+            assert_eq!(merge_state_of(&client), expected);
+            assert_eq!(
+                *client.merge_reads.borrow(),
+                ["statuses", "repo", "branch_protections", "commits"]
+            );
+        }
+    }
+
+    #[test]
     fn pr_view_reports_unknown_for_an_outdated_branch_rule_on_a_pr_from_a_fork() {
         // As when the check compared branch names, a head from another repository reads UNKNOWN.
         let mut pull = forgejo_pull(true);
