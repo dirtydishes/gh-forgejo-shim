@@ -26,7 +26,8 @@ const OTHER: &str = "4444444444444444444444444444444444444444";
 /// Each branch of `o/r` and its commit. `missing` has none.
 fn branch_sha(name: &str) -> Option<&'static str> {
     match name {
-        "main" | "same" => Some(BASE),
+        "main" | "same" | "tag-first" => Some(BASE),
+        "branch-empty" | "base-tag" => Some(HEAD),
         "case" | "disabled" | "feature" | "feature/topic" | "draft-work" | "dup" | "denied"
         | "boom" => Some(HEAD),
         "behind" => Some(OLD),
@@ -131,6 +132,17 @@ async fn start(prefixes: WipPrefixes, media: bool) -> (String, Arc<Mutex<Recorde
         }))
         .route("/api/v1/repos/renamed/new-name/git/commits/{rev}", get(|Path(rev): Path<String>| async move {
             Json(commit(branch_sha(&rev).unwrap_or(HEAD)))
+        }))
+        .route("/api/v1/repos/{user}/{repo}/branches/{*branch}", get(move |Path((_, _, branch)): Path<(String,String,String)>| async move {
+            let sha = match branch.as_str() {
+                "tag-first" | "refused" => Some(HEAD),
+                "branch-empty" | "base-tag" => Some(BASE),
+                _ => branch_sha(&branch),
+            };
+            match sha {
+                Some(id) => Json(json!({"commit":{"id":id}})).into_response(),
+                None => not_found(),
+            }
         }))
         // A private repository this token can't see: every read is a bare 404.
         .route("/api/v1/repos/o/hidden", get(move || async move { not_found() }))
@@ -655,4 +667,23 @@ async fn renamed_fork_with_no_commits_makes_no_write() {
     let reply = create(&gateway, "r", t3_request("renamed:main")).await;
     assert_eq!(reply.status, 422);
     assert!(recorded.lock().unwrap().creates.is_empty());
+}
+
+#[tokio::test]
+async fn branch_tips_win_over_same_named_tags() {
+    let (gateway, recorded) = start(WipPrefixes::default(), false).await;
+    for (base, head, expected) in [
+        ("main", "branch-empty", 422),
+        ("main", "tag-first", 201),
+        ("base-tag", "feature", 201),
+    ] {
+        let mut request = t3_request(head);
+        request["base"] = json!(base);
+        assert_eq!(
+            create(&gateway, "r", request).await.status,
+            expected,
+            "{base} {head}"
+        );
+    }
+    assert_eq!(recorded.lock().unwrap().creates.len(), 2);
 }

@@ -323,12 +323,37 @@ fn archived() -> Response {
         .into_response()
 }
 
+// Generic revision lookup can prefer a tag to a branch of the same name.
+// Forgejo creates pull requests from branches, so compare their tips directly.
+async fn branch_tip(
+    session: &Session,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) -> Result<String, Error> {
+    if !fga_core::forgejo::is_ref_name(branch) {
+        return Err(Error::NotFound);
+    }
+    #[derive(Deserialize)]
+    struct Tip {
+        id: String,
+    }
+    #[derive(Deserialize)]
+    struct Branch {
+        commit: Tip,
+    }
+    let mut path = vec!["repos", owner, repo, "branches"];
+    path.extend(branch.split('/'));
+    let branch: Branch = session.get(&path, &[]).await?;
+    Ok(branch.commit.id)
+}
+
 /// `POST /repos/{o}/{r}/pulls`, the create T3 Code sends. It maps the request as GraphQL's
 /// `createPullRequest` does: the title and body get back the Forgejo links of any gateway image
 /// links, a draft's title gets the WIP prefix, `head` may be `owner:branch` for a fork, and a fork
 /// gets maintainer edits unless `maintainer_can_modify` is false. A repository the token can't read
 /// is GitHub's 404 and an archived one its 403, before anything else. Missing or unknown branches,
-/// a same-repository head with no commits beyond its base, and a duplicate are GitHub's 422.
+/// a head with no commits beyond its base, and a duplicate are GitHub's 422.
 /// The create goes to Forgejo at most once, and once Forgejo has created the pull request the
 /// answer is 201 with the pull request as a REST read gives it.
 pub async fn create_pull(
@@ -415,7 +440,7 @@ pub async fn create_pull(
         Err(error) => return refused_because(error),
     };
     // Forgejo can create an empty pull request. Check for commits beyond the base first.
-    let base_commit = match session.resolve_commit(&owner, &name, &base).await {
+    let base_commit = match branch_tip(&session, &owner, &name, &base).await {
         Ok(commit) => commit,
         Err(Error::NotFound) => return invalid("base"),
         Err(error) => return rest_error(error),
@@ -456,16 +481,16 @@ pub async fn create_pull(
         (owner.as_str(), name.as_str())
     };
     {
-        let head_commit = match session.resolve_commit(user, repo, head_branch).await {
+        let head_commit = match branch_tip(&session, user, repo, head_branch).await {
             Ok(commit) => commit,
             Err(Error::NotFound) => return invalid("head"),
             Err(error) => return rest_error(error),
         };
-        let ahead = if head_commit.sha == base_commit.sha {
+        let ahead = if head_commit == base_commit {
             Some(0)
         } else {
             match session
-                .commits_missing_from(&owner, &name, &head_commit.sha, &base_commit.sha)
+                .commits_missing_from(&owner, &name, &head_commit, &base_commit)
                 .await
             {
                 Ok(ahead) => ahead,
