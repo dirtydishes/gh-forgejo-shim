@@ -2651,6 +2651,9 @@ fn a_forge_ssh_sends_elsewhere_refuses_an_ambiguous_secret_target() {
                 "--body",
                 "dummy-value",
             ],
+            // A cluster next to a command word takes no value from it (opus-r2#1).
+            &["-uo", "secret", "set", "", "DUMMY", "--user=false"],
+            &["-ub", "secret", "set", "-h", "DUMMY", "--user=false"],
         ] {
             renamed.refused(args, &[], AMBIGUOUS);
         }

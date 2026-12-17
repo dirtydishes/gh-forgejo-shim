@@ -415,27 +415,41 @@ pub(crate) fn shell_split(text: &str) -> Option<Vec<String>> {
 /// has no short flags, so `-h` takes a value too. A value-taking flag with at most one word after
 /// it ends the search, as does `--`.
 pub fn command_position(words: &[String]) -> Option<usize> {
+    find_command(words, None, &["help", "version"])
+}
+
+/// The position of the subcommand cobra's `Find` reaches under the command at `command`: the same
+/// `stripFlags` scan over every word but that one (`argsMinusFirstX`), where only the long flags
+/// in `no_value` take no value.
+pub fn subcommand_position(words: &[String], command: usize, no_value: &[&str]) -> Option<usize> {
+    find_command(words, Some(command), no_value)
+}
+
+fn find_command(words: &[String], skip: Option<usize>, no_value: &[&str]) -> Option<usize> {
+    let positions = (0..words.len())
+        .filter(|&at| Some(at) != skip)
+        .collect::<Vec<_>>();
     let mut pos = 0;
-    while pos < words.len() {
-        let word = words[pos].as_str();
+    while pos < positions.len() {
+        let word = words[positions[pos]].as_str();
         let takes_value = word.starts_with('-')
             && !word.contains('=')
             && match word.strip_prefix("--") {
-                Some(name) => !name.is_empty() && !matches!(name, "help" | "version"),
+                Some(name) => !name.is_empty() && !no_value.contains(&name),
                 None => word.len() == 2,
             };
         if word == "--" {
             return None;
         }
         if takes_value {
-            if words.len() - pos - 1 <= 1 {
+            if positions.len() - pos - 1 <= 1 {
                 return None;
             }
             pos += 2;
             continue;
         }
         if !word.is_empty() && !word.starts_with('-') {
-            return Some(pos);
+            return Some(positions[pos]);
         }
         pos += 1;
     }
