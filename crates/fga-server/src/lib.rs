@@ -182,7 +182,12 @@ pub fn app(state: AppState) -> Router {
         .route("/api/v3/rate_limit", get(rest::rate_limit))
         .route("/api/v3/user", get(rest::user))
         .route("/api/v3/repos/{owner}/{repo}", get(rest::repository))
-        .route("/api/v3/repos/{owner}/{repo}/pulls", get(rest::pulls))
+        .route(
+            "/api/v3/repos/{owner}/{repo}/pulls",
+            get(rest::pulls)
+                .post(rest::create_pull)
+                .layer(DefaultBodyLimit::max(MAX_REST_WRITE_BYTES)),
+        )
         .route(
             "/api/v3/repos/{owner}/{repo}/pulls/{number}",
             get(rest::pull),
@@ -486,6 +491,9 @@ fn names(authority: &[u8], name: &url::Host, port: u16, default: u16) -> bool {
 /// documents are a few KB. It bounds parsing; the schema's document cost check bounds the work
 /// and errors of validation, which the output budget never sees.
 const MAX_GRAPHQL_REQUEST_BYTES: usize = 512 * 1024;
+
+/// The largest REST write body: a pull request's title and body, bounded as GraphQL's are.
+const MAX_REST_WRITE_BYTES: usize = MAX_GRAPHQL_REQUEST_BYTES;
 
 /// The most errors one response lists; one more says how many were left out.
 const MAX_GRAPHQL_ERRORS: usize = 100;

@@ -215,7 +215,7 @@ impl Mutation {
         ctx: &Context<'_>,
         input: CreatePullRequestInput,
     ) -> async_graphql::Result<Option<CreatePullRequestPayload>> {
-        let (id, _) = named_repository(ctx, &input.repository_id).await?;
+        let (id, repository) = named_repository(ctx, &input.repository_id).await?;
         let session = ctx.data_unchecked::<Session>();
         let title = restore_media(ctx, session, &input.title)?;
         let title = if input.draft.unwrap_or(false) {
@@ -224,52 +224,35 @@ impl Mutation {
             title
         };
         let body = restore_media(ctx, session, input.body.as_deref().unwrap_or(""))?;
-        let mut source = session
-            .create_pull(
+        let opened = session
+            .open_pull(
                 &id.owner,
                 &id.repository,
+                &repository,
                 forgejo::CreatePull {
                     base: &input.base_ref_name,
                     head: &input.head_ref_name,
                     title: &title,
                     body: &body,
                 },
+                input.maintainer_can_modify.unwrap_or(true),
             )
             .await
             .map_err(write_error)?;
-        // Forgejo's create ignores maintainer edits (`modules/structs/pull.go:80-91`), which only
-        // matter for a fork. The PR exists now, so a refused edit returns it alongside an error
-        // that names it, rather than failing in a way that invites creating it again.
-        let fork = source.head.repo.as_ref().is_some_and(|head| {
-            !head.owner.login.eq_ignore_ascii_case(&id.owner)
-                || head
-                    .name
-                    .as_ref()
-                    .is_some_and(|name| name != &id.repository)
-        });
-        if fork && input.maintainer_can_modify.unwrap_or(true) {
-            let edit = forgejo::EditPull {
-                allow_maintainer_edit: Some(true),
-                ..Default::default()
-            };
-            match session
-                .edit_pull(&id.owner, &id.repository, source.number, edit)
-                .await
-            {
-                Ok(edited) => source = edited,
-                Err(_) => ctx.add_error(
-                    async_graphql::Error::new(format!(
-                        "Created {}, but Forgejo refused to let maintainers edit its branch",
-                        map::pull_web_url(&source.html_url)
-                    ))
-                    .extend_with(|_, e| e.set("type", "UNPROCESSABLE"))
-                    .into_server_error(ctx.item.pos),
-                ),
-            }
+        // The PR exists, so a refused maintainer edit returns it alongside an error that names it.
+        if opened.maintainer_edit_refused {
+            ctx.add_error(
+                async_graphql::Error::new(format!(
+                    "Created {}, but Forgejo refused to let maintainers edit its branch",
+                    map::pull_web_url(&opened.pull.html_url)
+                ))
+                .extend_with(|_, e| e.set("type", "UNPROCESSABLE"))
+                .into_server_error(ctx.item.pos),
+            );
         }
         Ok(Some(CreatePullRequestPayload {
             client_mutation_id: input.client_mutation_id,
-            pull_request: Some(PullRequest::new(source, &id.owner, &id.repository)),
+            pull_request: Some(PullRequest::new(opened.pull, &id.owner, &id.repository)),
         }))
     }
     async fn add_comment(
@@ -681,12 +664,14 @@ fn restore_media(
         ctx.data_opt::<crate::media::MediaStore>(),
         ctx.data_opt::<url::Url>(),
     ) {
-        (Some(media), Some(public)) => media.restore_markdown(body, session, public).map_err(|_| {
-            async_graphql::Error::new(
-                "The text holds an image link from this gateway that has expired or wasn't issued to this login. Read the pull request again and redo the change.",
-            )
-            .extend_with(|_, e| e.set("type", "UNPROCESSABLE"))
-        }),
+        (Some(media), Some(public)) => {
+            media
+                .restore_markdown(body, session, public)
+                .map_err(|error| {
+                    async_graphql::Error::new(error.to_string())
+                        .extend_with(|_, e| e.set("type", "UNPROCESSABLE"))
+                })
+        }
         _ => Ok(body.to_owned()),
     }
 }

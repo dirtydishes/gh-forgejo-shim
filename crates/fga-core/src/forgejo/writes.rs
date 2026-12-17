@@ -35,6 +35,13 @@ pub enum WriteError {
     Validation,
     #[error("The gateway can't send this branch name to Forgejo")]
     UnsendableBranch,
+    /// An open pull request already joins this head, named `owner:branch`, to the base.
+    #[error("A pull request already exists for {0}.")]
+    PullExists(String),
+    #[error("No commits between {base} and {head}")]
+    NoCommits { base: String, head: String },
+    #[error("Repository was archived so is read-only.")]
+    Archived,
 }
 
 /// Forgejo v15 pull.go:940-1033 uses both ctx.Error messages and raw Go structs.
@@ -117,6 +124,32 @@ pub struct CreatePull<'a> {
     pub body: &'a str,
 }
 
+/// A pull request [`Session::open_pull`] opened.
+pub struct OpenedPull {
+    pub pull: PullRequest,
+    /// Forgejo refused to let maintainers edit the fork's branch. The pull request exists anyway.
+    pub maintainer_edit_refused: bool,
+}
+
+/// Only a contribution from a fork can grant edits. When the base itself is a fork,
+/// the head might be its upstream repository. Without parent metadata we cannot rule
+/// that out, so leave the branch permissions alone.
+fn from_fork(pull: &PullRequest, base: &Repository) -> bool {
+    let Some(head) = &pull.head.repo else {
+        return false;
+    };
+    if head.owner.login.eq_ignore_ascii_case(&base.owner.login) {
+        return false;
+    }
+    match &base.parent {
+        Some(parent) => {
+            head.owner.id != parent.owner.id
+                && !head.owner.login.eq_ignore_ascii_case(&parent.owner.login)
+        }
+        None => !base.fork,
+    }
+}
+
 #[derive(Serialize)]
 pub struct CreateIssue<'a> {
     pub title: &'a str,
@@ -187,6 +220,10 @@ impl Session {
         Ok(reply)
     }
 
+    /// Create a pull request. The refusals GitHub names get their own errors
+    /// (`routers/api/v1/repo/pull.go` `CreatePullRequest`): Forgejo's 409 is an open pull request
+    /// for the same head and base, its 422 naming no changes is a head equal to its base, and its
+    /// 423 is an archived repository, which would otherwise read as a server fault.
     pub async fn create_pull(
         &self,
         owner: &str,
@@ -196,7 +233,62 @@ impl Session {
         let response = self
             .write(Method::POST, &["repos", owner, repo, "pulls"], Some(&input))
             .await?;
+        match response.status {
+            StatusCode::CONFLICT => {
+                let label = if input.head.contains(':') {
+                    input.head.to_owned()
+                } else {
+                    format!("{owner}:{}", input.head)
+                };
+                return Err(WriteError::PullExists(label));
+            }
+            StatusCode::LOCKED => return Err(WriteError::Archived),
+            StatusCode::UNPROCESSABLE_ENTITY
+                if response.json::<serde_json::Value>().is_ok_and(|value| {
+                    value["message"].as_str().is_some_and(|message| {
+                        message.ends_with("There are no changes between the head and the base")
+                    })
+                }) =>
+            {
+                return Err(WriteError::NoCommits {
+                    base: input.base.to_owned(),
+                    head: input.head.to_owned(),
+                });
+            }
+            _ => {}
+        }
         Ok(written(response)?.json()?)
+    }
+
+    /// Create a pull request as GitHub does. Forgejo's create ignores maintainer edits
+    /// (`modules/structs/pull.go:80-91`), which only matter for a fork, so a fork's pull request
+    /// gets them in one follow-up edit when `maintainer_can_modify`. The pull request exists once
+    /// Forgejo answers the create, so a refused edit returns it with `maintainer_edit_refused` set,
+    /// never an error that invites creating it again.
+    pub async fn open_pull(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &Repository,
+        input: CreatePull<'_>,
+        maintainer_can_modify: bool,
+    ) -> Result<OpenedPull, WriteError> {
+        let mut pull = self.create_pull(owner, repo, input).await?;
+        let mut maintainer_edit_refused = false;
+        if maintainer_can_modify && from_fork(&pull, base) {
+            let edit = EditPull {
+                allow_maintainer_edit: Some(true),
+                ..Default::default()
+            };
+            match self.edit_pull(owner, repo, pull.number, edit).await {
+                Ok(edited) => pull = edited,
+                Err(_) => maintainer_edit_refused = true,
+            }
+        }
+        Ok(OpenedPull {
+            pull,
+            maintainer_edit_refused,
+        })
     }
 
     pub async fn create_issue(

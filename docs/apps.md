@@ -14,7 +14,8 @@ T3 Code reads pull requests by sending GitHub GraphQL to `https://<forge>/api/gr
 through `gh`, once `gh auth token` gives it a token for the host. Only a gateway in
 [server mode](gateway/server-mode.md) answers there. The gateway serves the documents behind its
 pull request panel, the `pull_request_read` tool and its pull request watch, so a watched pull
-request wakes its thread when Forgejo's checks finish. In server mode it also serves images that a pull
+request wakes its thread when Forgejo's checks finish. It also serves the REST call T3 Code opens a
+pull request with, a draft or one from a fork included. In server mode it also serves images that a pull
 request description links from the repository's own files (`/raw/` and `/media/` links) through
 short-lived URLs under `/api/v3/`, so they load in a private repository's pull request viewer;
 writing the description back restores the original links. Images attached by drag and drop

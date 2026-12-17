@@ -76,7 +76,8 @@ assigned, unassigned, renamed and cross-referenced events), and empty project co
 for classic projects, which Forgejo lacks. Its mutations cover `gh pr create`, `comment`, `edit`,
 `close`, `reopen`, `ready` (both ways) and `merge`, including auto-merge, `gh issue comment`, and a
 non-interactive `gh issue create` with a title and body ([DESIGN.md](DESIGN.md) lists the flags it
-refuses).
+refuses). Over REST, `POST /api/v3/repos/{o}/{r}/pulls` opens a pull request the way
+`createPullRequest` does, for clients such as T3 Code that don't use GraphQL for it.
 `search` supports the repo-scoped author and review-request queries from `pr status`. Unsupported
 search qualifiers return an error. `merged:` takes GitHub's date ranges (`>=2026-11-01`,
 `2026-11-01..2026-11-30` and the like, in UTC unless a time names an offset); Forgejo can't filter

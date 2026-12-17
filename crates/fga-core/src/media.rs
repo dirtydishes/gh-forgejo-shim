@@ -837,7 +837,10 @@ fn holds_live_token(text: &str, inner: &StoreInner, now: Instant) -> bool {
 
 /// Text written back holds a gateway image link that the gateway can't turn back into its
 /// original Forgejo URL for this caller.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "The text holds an image link from this gateway that has expired or wasn't issued to this login. Read the pull request again and redo the change."
+)]
 pub struct Unrestorable;
 
 async fn fetch_target(
