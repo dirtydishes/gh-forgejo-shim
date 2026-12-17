@@ -286,6 +286,45 @@ async fn the_detail_read_returns_checks_without_a_merge_queue() {
     assert_eq!(run["conclusion"], "SUCCESS");
 }
 
+/// T3 Code 0.1.17 reads a Forgejo pull request with `PullRequestCoreEnterprise`, and adds
+/// `rateLimit{cost}` to it as it does to every query. It counts the cost only when it is a
+/// whole number of at least 0.
+#[tokio::test]
+async fn the_detail_read_answers_t3_codes_rate_limit_cost() {
+    let query = include_str!(
+        "../../../fixtures/clients/t3code-0.1.17-documents/query-PullRequestCoreEnterprise.graphql"
+    );
+    let data = execute(
+        "PullRequestCoreEnterprise",
+        query,
+        "success",
+        core_variables(),
+    )
+    .await;
+    let cost = &data["rateLimit"]["cost"];
+    assert!(cost.as_u64().is_some(), "{cost}");
+    let pr = &data["repository"]["pullRequest"];
+    assert_eq!(pr["number"], 1);
+    assert_eq!(pr["baseRef"]["compare"]["behindBy"], 2);
+    let run = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"][0];
+    assert_eq!(run["name"], "test");
+    assert_eq!(run["conclusion"], "SUCCESS");
+}
+
+/// A pull request with more checks than the detail read holds pages them with this document.
+#[tokio::test]
+async fn the_check_pages_answer_t3_codes_rate_limit_cost() {
+    let query = include_str!(
+        "../../../fixtures/clients/t3code-0.1.17-documents/query-PullRequestCheckContexts.graphql"
+    );
+    let variables = with(json!({"required":false,"after":null}));
+    let data = execute("PullRequestCheckContexts", query, "pending", variables).await;
+    assert!(data["rateLimit"]["cost"].as_u64().is_some(), "{data}");
+    let contexts = &data["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
+        ["contexts"];
+    assert_eq!(contexts["nodes"][0]["name"], "test");
+}
+
 /// A watch wakes when a check finishes: the detail read shows the job completed.
 #[tokio::test]
 async fn a_finished_job_reads_as_completed() {

@@ -72,6 +72,9 @@ fn refused_by_a_limit(errors: &[ServerError]) -> bool {
 /// T3 Code's GraphQL documents, as its build renders them (`fixtures/clients/README.md`).
 const T3_DOCUMENTS: &str = "fixtures/clients/t3code-0.1.13-documents";
 const T3_0_1_16: &str = "fixtures/clients/t3code-0.1.16-documents";
+/// From 0.1.17, T3 Code adds `rateLimit{cost}` to every query it sends, and reads a Forgejo
+/// pull request with `PullRequestCoreEnterprise`.
+const T3_0_1_17: &str = "fixtures/clients/t3code-0.1.17-documents";
 
 /// The documents T3 Code sends to show a pull request, run `pull_request_read`, and poll a
 /// watched one, each at the largest batch it aliases. T3 Code fails the whole read when a
@@ -100,7 +103,11 @@ async fn t3_codes_pull_request_reads_validate() {
     for (dir, name) in T3_PULL_REQUEST_READS
         .map(|name| (T3_DOCUMENTS, name))
         .into_iter()
-        .chain([(T3_0_1_16, "query-PullRequestCore.graphql")])
+        .chain([
+            (T3_0_1_16, "query-PullRequestCore.graphql"),
+            (T3_0_1_17, "query-PullRequestCoreEnterprise.graphql"),
+            (T3_0_1_17, "query-PullRequestCheckContexts.graphql"),
+        ])
     {
         let query = std::fs::read_to_string(root().join(dir).join(name)).expect(name);
         if let Err(errors) = validate(builder(), &query).await {
@@ -128,6 +135,7 @@ fn documents() -> Vec<(String, String)> {
         "crates/fga-core/tests/fixtures/chatgpt",
         T3_DOCUMENTS,
         T3_0_1_16,
+        T3_0_1_17,
     ] {
         let mut paths: Vec<PathBuf> = std::fs::read_dir(root().join(dir))
             .expect("fixture directory")

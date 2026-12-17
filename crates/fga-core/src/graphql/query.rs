@@ -3,7 +3,7 @@ use crate::{
     forgejo::{self, Session},
     ids,
 };
-use async_graphql::{Context, Enum, ID, InputObject, Interface, Object, Union};
+use async_graphql::{Context, Enum, ID, InputObject, Interface, Object, SimpleObject, Union};
 
 pub struct Query;
 #[Object]
@@ -61,6 +61,40 @@ impl Query {
         }
         super::search::search(ctx, &query, first, last, after).await
     }
+    /// Forgejo has no GraphQL rate limit and the gateway sets none, so this answers like
+    /// `GET /api/v3/rate_limit`: GitHub's hourly ceiling with nothing used, renewing in an hour.
+    /// T3 Code adds `rateLimit{cost}` to every query it sends. Nullable, as on GitHub.
+    async fn rate_limit(
+        &self,
+        #[graphql(name = "dryRun", default = false)] _dry_run: bool,
+    ) -> Option<RateLimit> {
+        let reset =
+            time::OffsetDateTime::now_utc().replace_nanosecond(0).ok()? + time::Duration::HOUR;
+        let reset_at = reset
+            .format(&time::format_description::well_known::Rfc3339)
+            .ok()?;
+        Some(RateLimit {
+            cost: 1,
+            limit: RATE_LIMIT,
+            remaining: RATE_LIMIT,
+            used: 0,
+            reset_at: DateTime(reset_at),
+        })
+    }
+}
+
+/// GitHub's GraphQL points an hour for a user.
+const RATE_LIMIT: i32 = 5000;
+
+/// GitHub's `RateLimit`, less `nodeCount`, which the gateway doesn't count.
+#[derive(SimpleObject)]
+pub struct RateLimit {
+    /// GitHub's least cost for a query.
+    cost: i32,
+    limit: i32,
+    remaining: i32,
+    used: i32,
+    reset_at: DateTime,
 }
 #[derive(Interface)]
 #[graphql(field(name = "id", ty = "ID"))]
@@ -413,4 +447,33 @@ pub enum RepositoryPermission {
     Read,
     Triage,
     Write,
+}
+
+#[cfg(test)]
+mod tests {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+    /// GitHub's shape, with the gateway's full budget, for a client that asks for every field.
+    #[tokio::test]
+    async fn rate_limit_reports_a_full_hourly_budget() {
+        let before = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+        let response = super::super::schema()
+            .execute("{rateLimit(dryRun:true){cost limit remaining used resetAt}}")
+            .await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        let data = serde_json::to_value(response.data).unwrap();
+        let limit = &data["rateLimit"];
+        assert_eq!(
+            (
+                &limit["cost"],
+                &limit["limit"],
+                &limit["remaining"],
+                &limit["used"]
+            ),
+            (&1.into(), &5000.into(), &5000.into(), &0.into())
+        );
+        let reset = OffsetDateTime::parse(limit["resetAt"].as_str().unwrap(), &Rfc3339).unwrap();
+        let after = OffsetDateTime::now_utc();
+        assert!(reset >= before + time::Duration::HOUR && reset <= after + time::Duration::HOUR);
+    }
 }

@@ -109,6 +109,9 @@ rate-limit API and the gateway sets no limits of its own. It reports GitHub's pe
 nothing used: 5000 an hour for `core` and `graphql`, and 30 and 10 a minute for `search` and
 `code_search`, each with a reset at the end of its window. `rate` repeats `core`. A script that
 paces itself by `remaining` never waits.
+GraphQL's `rateLimit` answers the same way: a `cost` of 1, GitHub's 5000 an hour with nothing
+used, and a `resetAt` an hour away. It has no `nodeCount`. T3 Code adds `rateLimit{cost}` to every
+query, so without it each of T3 Code's reads fails.
 
 Run the gates from the repository root:
 
