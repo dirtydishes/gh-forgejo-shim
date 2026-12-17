@@ -397,8 +397,12 @@ async fn pr_commits_are_oldest_first_so_last_one_is_the_head() {
     server.abort();
 }
 
+const BEHIND_BASE: &str = "b000000000000000000000000000000000000000";
+const BEHIND_HEAD: &str = "a000000000000000000000000000000000000000";
+const GONE: &str = "9000000000000000000000000000000000000000";
+
 #[tokio::test]
-async fn retries_ambiguous_mergeability_once_and_compares_branches_by_name() {
+async fn retries_ambiguous_mergeability_once_and_reads_behind_by_sha() {
     use std::sync::{Arc, Mutex};
     let hits = Arc::new(Mutex::new(HashMap::<i32, usize>::new()));
     let upstream = Router::new()
@@ -422,21 +426,27 @@ async fn retries_ambiguous_mergeability_once_and_compares_branches_by_name() {
             }),
         )
         .route(
-            "/api/v1/repos/e2e/oracle/compare/{*refs}",
-            get(
-                |axum::extract::Path(refs): axum::extract::Path<String>,
-                 Query(query): Query<HashMap<String, String>>| async move {
-                    assert_eq!(query["files"], "false");
-                    assert_eq!(query["verification"], "false");
-                    match refs.as_str() {
-                        "release/1...feature" => Json(json!({"total_commits":1,
-                            "commits":[{"sha":"h","parents":[{"sha":"b"}]}]}))
-                        .into_response(),
-                        "main...gone" => StatusCode::NOT_FOUND.into_response(),
-                        _ => panic!("unexpected compare {refs}"),
+            "/api/v1/repos/e2e/oracle/commits",
+            get(|Query(query): Query<HashMap<String, String>>| async move {
+                // One commit settles it, and the read skips every per-commit extra.
+                assert_eq!(
+                    [
+                        &query["limit"],
+                        &query["stat"],
+                        &query["verification"],
+                        &query["files"]
+                    ],
+                    ["1", "false", "false", "false"]
+                );
+                match (query["sha"].as_str(), query["not"].as_str()) {
+                    (BEHIND_BASE, BEHIND_HEAD) => {
+                        Json(json!([{"sha": BEHIND_BASE}])).into_response()
                     }
-                },
-            ),
+                    (BEHIND_HEAD, BEHIND_BASE) => Json(json!([])).into_response(),
+                    (GONE, _) => StatusCode::NOT_FOUND.into_response(),
+                    other => panic!("unexpected commits read {other:?}"),
+                }
+            }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let forgejo = Forgejo::new(
@@ -464,24 +474,21 @@ async fn retries_ambiguous_mergeability_once_and_compares_branches_by_name() {
         *hits.lock().unwrap(),
         HashMap::from([(1, 2), (2, 2), (3, 1)])
     );
-    // The compare names branches, slashes and all; one Forgejo can't make is `None`.
-    assert_eq!(
-        session
-            .branch_commits("e2e", "oracle", "release/1", "feature")
-            .await
-            .unwrap(),
-        Some(vec![fga_core::forgejo::ComparedCommit {
-            sha: "h".into(),
-            parents: vec!["b".into()]
-        }])
-    );
-    assert_eq!(
-        session
-            .branch_commits("e2e", "oracle", "main", "gone")
-            .await
-            .unwrap(),
-        None
-    );
+    // `base` lacks nothing `head` holds when the list is empty; one Forgejo can't find is `None`,
+    // and so is a name that isn't a full commit ID, which is never sent.
+    let lacks = |base: &'static str, head: &'static str| {
+        let session = session.clone();
+        async move {
+            session
+                .head_lacks_base("e2e", "oracle", base, head)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(lacks(BEHIND_BASE, BEHIND_HEAD).await, Some(true));
+    assert_eq!(lacks(BEHIND_HEAD, BEHIND_BASE).await, Some(false));
+    assert_eq!(lacks(GONE, BEHIND_HEAD).await, None);
+    assert_eq!(lacks("main", BEHIND_HEAD).await, None);
     server.abort();
 }
 

@@ -356,25 +356,19 @@ impl PullRequest {
         let behind = match &protection {
             Some(p) if p.block_on_outdated_branch => {
                 let (head, base) = (&self.source.head, &self.source.base);
-                // Branch names, not SHAs, keep a ref named like a SHA out of the compare, and
-                // `head_holds_base` keeps the answer to the commits whose checks were read,
-                // whatever the names resolved to. A deleted head, or one in another repository,
-                // has no branch here to name.
-                if !head.exists()
-                    || !head.lives_in(&self.owner, &self.repo)
-                    || forgejo::named_like_a_ref(&base.ref_name)
-                {
+                // A deleted head has no branch to update. A head from another repository still
+                // reads UNKNOWN, as it did when this check compared branch names.
+                if !head.exists() || !head.lives_in(&self.owner, &self.repo) {
                     return Ok(map::MergeStateStatus::Unknown);
                 }
-                let Some(commits) = session
-                    .branch_commits(&self.owner, &self.repo, &base.ref_name, &head.ref_name)
+                // By the SHAs whose checks were read, so a branch moved since, or a ref named
+                // like either SHA, can't change the answer.
+                match session
+                    .head_lacks_base(&self.owner, &self.repo, &base.sha, &head.sha)
                     .await
                     .map_err(error)?
-                else {
-                    return Ok(map::MergeStateStatus::Unknown);
-                };
-                match forgejo::head_holds_base(&commits, &head.sha, &base.sha) {
-                    Some(holds) => !holds,
+                {
+                    Some(lacks) => lacks,
                     None => return Ok(map::MergeStateStatus::Unknown),
                 }
             }

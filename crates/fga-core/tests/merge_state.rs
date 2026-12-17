@@ -1,5 +1,6 @@
 //! The gateway's `mergeStateStatus` reads only what it can tie to the PR's own commits, and reads
-//! UNKNOWN, never CLEAN, when the forge can't show it the base branch or the comparison.
+//! UNKNOWN, never CLEAN, when the forge can't show it the base branch or whether the head holds
+//! the base.
 use axum::{
     Json, Router,
     http::{StatusCode, Uri},
@@ -7,11 +8,11 @@ use axum::{
 };
 use fga_core::forgejo::Forgejo;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 const HEAD: &str = "abc123abc123abc123abc123abc123abc123abc1";
 const BASE: &str = "def456def456def456def456def456def456def4";
-const OLDER: &str = "0123456789abcdef0123456789abcdef01234567";
 const LATER: &str = "fedcba9876543210fedcba9876543210fedcba98";
 
 fn user() -> Value {
@@ -35,6 +36,14 @@ fn compare(commits: &[(&str, &[&str])]) -> Value {
     json!({"total_commits": commits.len(), "commits": commits})
 }
 
+/// The one read that decides the behind check, by the PR's recorded base and head SHAs.
+fn lacks_read(base: &str) -> String {
+    format!(
+        "/api/v1/repos/e2e/oracle/commits?sha={base}&not={HEAD}&limit=1&stat=false\
+         &verification=false&files=false"
+    )
+}
+
 /// One open, mergeable PR #1 from `feature` into the base branch, both in `e2e/oracle`.
 #[derive(Clone)]
 struct Forge {
@@ -51,10 +60,12 @@ struct Forge {
     rules: Value,
     /// `branches/{base}`; `None` answers 404.
     summary: Option<Value>,
-    /// `compare/{base}...feature`; `None` answers 404.
-    branch_compare: Option<Value>,
-    /// `compare/{HEAD}...{BASE}` once branches are named like both SHAs; `None` answers 404.
-    shadow_compare: Option<Value>,
+    /// What a compare of the branches by name, `compare/{base}...feature`, would list. The
+    /// gateway never reads it: the branches may have moved since the PR was read.
+    branch_compare: Value,
+    /// `commits?sha={base_sha}&not={HEAD}`: the base's commits the head lacks; `None` answers
+    /// 404. Any other pair of commits answers that the head lacks one.
+    lacks: Option<Value>,
 }
 
 impl Default for Forge {
@@ -71,14 +82,14 @@ impl Default for Forge {
             rules: json!([{"rule_name":"main","enable_status_check":true,
                 "status_check_contexts":["ci"],"block_on_outdated_branch":true}]),
             summary: Some(json!({"name":"main","protected":false,"status_check_contexts":[]})),
-            branch_compare: Some(compare(&[(HEAD, &[BASE])])),
-            shadow_compare: Some(json!({"total_commits":0,"commits":[]})),
+            branch_compare: compare(&[(HEAD, &[BASE])]),
+            lacks: Some(json!([])),
         }
     }
 }
 
 impl Forge {
-    fn answer(&self, path: &str) -> Response {
+    fn answer(&self, path: &str, query: &HashMap<String, String>) -> Response {
         let repo = json!({"name":"oracle","owner":user()});
         let mut head_owner = user();
         head_owner["login"] = json!(self.head_owner);
@@ -114,25 +125,35 @@ impl Forge {
             _ if rest == format!("/commits/{HEAD}/statuses") => {
                 Json(self.shadow_statuses.clone()).into_response()
             }
+            "/commits"
+                if query.get("sha").map(String::as_str) == Some(self.base_sha)
+                    && query.get("not").map(String::as_str) == Some(HEAD) =>
+            {
+                found(&self.lacks)
+            }
+            "/commits" => Json(json!([{"sha": LATER}])).into_response(),
             _ if rest == format!("/branches/{}", self.base_ref) => found(&self.summary),
             _ if rest == format!("/compare/{}...feature", self.base_ref) => {
-                found(&self.branch_compare)
-            }
-            _ if rest == format!("/compare/{HEAD}...{}", self.base_sha) => {
-                found(&self.shadow_compare)
+                Json(self.branch_compare.clone()).into_response()
             }
             _ => StatusCode::NOT_FOUND.into_response(),
         }
     }
 }
 
-/// The PR's `mergeStateStatus` and the path of every request the gateway sent.
+/// The PR's `mergeStateStatus` and every request the gateway sent, as path and query.
 async fn merge_state(forge: Forge) -> (String, Vec<String>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = seen.clone();
     let upstream = Router::new().fallback(move |uri: Uri| {
-        record.lock().unwrap().push(uri.path().to_string());
-        let reply = forge.answer(uri.path());
+        record.lock().unwrap().push(
+            uri.path_and_query()
+                .map_or_else(|| uri.path().to_string(), ToString::to_string),
+        );
+        let query = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+            .into_owned()
+            .collect();
+        let reply = forge.answer(uri.path(), &query);
         async move { reply }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -148,7 +169,8 @@ async fn merge_state(forge: Forge) -> (String, Vec<String>) {
     let response = fga_core::graphql::schema()
         .execute(
             async_graphql::Request::new(
-                r#"{repository(owner:"e2e",name:"oracle"){pullRequest(number:1){mergeStateStatus}}}"#,
+                r#"{repository(owner:"e2e",name:"oracle"){pullRequest(number:1){
+                    mergeStateStatus}}}"#,
             )
             .data(session)
             .data("https://forge.test".parse::<url::Url>().unwrap()),
@@ -166,10 +188,17 @@ async fn merge_state(forge: Forge) -> (String, Vec<String>) {
 }
 
 /// The fixture reads CLEAN as it stands, for an admin and for a reader of an unprotected branch,
-/// so the UNKNOWN cases below come from what each changes.
+/// so the UNKNOWN cases below come from what each changes. The admin's outdated-branch rule is
+/// settled by one read of the PR's own SHAs, never by a compare of branch names.
 #[tokio::test]
 async fn a_pr_whose_head_holds_the_base_and_passes_reads_clean() {
-    assert_eq!(merge_state(Forge::default()).await.0, "CLEAN");
+    let (state, seen) = merge_state(Forge::default()).await;
+    assert_eq!(state, "CLEAN");
+    assert!(seen.contains(&lacks_read(BASE)), "{seen:?}");
+    assert!(
+        !seen.iter().any(|path| path.contains("/compare/")),
+        "{seen:?}"
+    );
     let reader = Forge {
         admin: false,
         ..Forge::default()
@@ -193,62 +222,53 @@ async fn a_branch_named_like_the_head_sha_never_stands_in_its_statuses() {
     );
 }
 
-/// A compare of the PR's SHAs would compare branches named like them instead.
+/// A base commit the head lacks makes the PR BEHIND under a rule that blocks outdated branches.
 #[tokio::test]
-async fn a_branch_named_like_a_sha_never_hides_an_outdated_head() {
+async fn a_head_that_lacks_the_base_reads_behind() {
     let (state, seen) = merge_state(Forge {
-        branch_compare: Some(compare(&[(HEAD, &[OLDER])])),
+        lacks: Some(json!([{"sha": BASE}])),
         ..Forge::default()
     })
     .await;
     assert_eq!(state, "BEHIND");
-    assert!(
-        seen.contains(&"/api/v1/repos/e2e/oracle/compare/main...feature".to_string()),
-        "{seen:?}"
-    );
+    assert!(seen.contains(&lacks_read(BASE)), "{seen:?}");
 }
 
-/// The compare names branches, which may have moved since the PR was read; a list whose tip isn't
-/// the head whose checks were read says nothing about that head.
+/// The PR was read with base B. The base branch then moved on to C, built on B, so a compare of
+/// the branches lists only the head H, built on C. H holds B, so the PR isn't behind.
 #[tokio::test]
-async fn a_compare_about_another_head_reads_unknown() {
+async fn a_base_that_moved_on_never_makes_a_head_that_holds_it_read_behind() {
     let moved = Forge {
-        branch_compare: Some(compare(&[(LATER, &[HEAD]), (HEAD, &[BASE])])),
+        branch_compare: compare(&[(HEAD, &[LATER])]),
         ..Forge::default()
     };
-    assert_eq!(merge_state(moved).await.0, "UNKNOWN");
+    assert_eq!(merge_state(moved).await.0, "CLEAN");
 }
 
+/// Forgejo answers 404 when it can't find a commit the read names.
 #[tokio::test]
-async fn a_compare_the_forge_cant_make_reads_unknown() {
-    let refused = Forge {
-        branch_compare: None,
-        shadow_compare: None,
+async fn a_head_or_base_the_forge_cant_find_reads_unknown() {
+    let missing = Forge {
+        lacks: None,
         ..Forge::default()
     };
-    assert_eq!(merge_state(refused).await.0, "UNKNOWN");
+    assert_eq!(merge_state(missing).await.0, "UNKNOWN");
 }
 
-/// A list cut short could drop the commit built on the base.
-#[tokio::test]
-async fn a_compare_listing_fewer_commits_than_it_counts_reads_unknown() {
-    let mut cut = compare(&[(HEAD, &[OLDER])]);
-    cut["total_commits"] = json!(2);
-    let cut = Forge {
-        branch_compare: Some(cut),
-        ..Forge::default()
-    };
-    assert_eq!(merge_state(cut).await.0, "UNKNOWN");
-}
-
-/// A fork's head branch isn't in the base repository, so the compare can't name it.
+/// A head from another repository reads UNKNOWN under an outdated-branch rule, as it did when this
+/// check compared branch names.
 #[tokio::test]
 async fn a_head_from_a_fork_reads_unknown_under_an_outdated_branch_rule() {
-    let fork = Forge {
+    let (state, seen) = merge_state(Forge {
         head_owner: "fork",
         ..Forge::default()
-    };
-    assert_eq!(merge_state(fork).await.0, "UNKNOWN");
+    })
+    .await;
+    assert_eq!(state, "UNKNOWN");
+    assert!(
+        !seen.iter().any(|path| path.contains("/commits?")),
+        "{seen:?}"
+    );
 }
 
 /// A reader learns the rule from the base branch's summary; with no branch there is no rule to
@@ -263,10 +283,12 @@ async fn a_base_branch_the_forge_cant_find_reads_unknown() {
     assert_eq!(merge_state(missing).await.0, "UNKNOWN");
 }
 
-/// A name that could climb out of the API path is never sent, so its branch can't be read.
+/// A name that could climb out of the API path is never sent. A reader can't read the branch's
+/// rule without it, so the state is unknown. An admin matches the rule list by name and settles
+/// the rest by SHA, so the name goes in no path.
 #[tokio::test]
-async fn a_base_branch_name_that_cant_go_in_a_path_reads_unknown() {
-    for admin in [false, true] {
+async fn a_base_branch_name_that_cant_go_in_a_path_is_never_sent() {
+    for (admin, expected) in [(false, "UNKNOWN"), (true, "CLEAN")] {
         let (state, seen) = merge_state(Forge {
             admin,
             base_ref: "a%2Fb",
@@ -274,7 +296,7 @@ async fn a_base_branch_name_that_cant_go_in_a_path_reads_unknown() {
             ..Forge::default()
         })
         .await;
-        assert_eq!(state, "UNKNOWN", "admin: {admin}");
+        assert_eq!(state, expected, "admin: {admin}");
         assert!(
             !seen.iter().any(|path| path.contains("a%2")),
             "admin {admin}: {seen:?}"
@@ -289,8 +311,7 @@ async fn a_deleted_base_branch_reads_unknown_for_an_admin() {
     let deleted = Forge {
         base_sha: "",
         summary: None,
-        branch_compare: None,
-        shadow_compare: None,
+        lacks: None,
         ..Forge::default()
     };
     assert_eq!(merge_state(deleted).await.0, "UNKNOWN");

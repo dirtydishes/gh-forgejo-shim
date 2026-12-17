@@ -1,8 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
-pub use fga_core::forgejo::ComparedCommit;
-use fga_core::forgejo::{compared_commits, BranchSummary, CommitStatus, Protection, Review};
+use fga_core::forgejo::{full_commit_id, BranchSummary, CommitStatus, Protection, Review};
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION, USER_AGENT};
 use reqwest::redirect::Policy;
@@ -583,27 +582,32 @@ impl ForgejoClient {
             .map_err(|error| ForgejoError::new(format!("invalid Forgejo response: {error}")))
     }
 
-    /// The commits on branch `head` that branch `base` lacks, each with its parents: Forgejo's
-    /// compare `base...head`, both branches in `repo`. A compare the forge can't make, or whose
-    /// list doesn't hold as many commits as it counts, is an error. The route takes the branches' slashes literally.
-    pub fn branch_commits(
-        &self,
-        repo: &RepoRef,
-        base: &str,
-        head: &str,
-    ) -> ForgejoResult<Vec<ComparedCommit>> {
-        let compare = self.request_json(
+    /// Whether head commit `head` lacks base commit `base`: the gateway's
+    /// `Session::head_lacks_base`. Forgejo lists `commits?sha={base}&not={head}` with
+    /// `git log {base} --not {head}`, and git reads a full commit ID as that commit even where a
+    /// branch or tag shares its name, so the answer is about these two commits however the
+    /// branches have moved. One listed commit settles it. Anything but full commit IDs, or a
+    /// commit Forgejo can't find, is an error.
+    pub fn head_lacks_base(&self, repo: &RepoRef, base: &str, head: &str) -> ForgejoResult<bool> {
+        if !full_commit_id(base) || !full_commit_id(head) {
+            return Err(ForgejoError::new(
+                "the behind check needs full commit IDs for the head and base",
+            ));
+        }
+        let commits = self.request_json(
             Method::GET,
             format!(
-                "{}/compare/{}...{}?files=false&verification=false",
-                self.repo_api_base_url(repo)?,
-                branch_path(base)?,
-                branch_path(head)?
+                "{}/commits?sha={base}&not={head}&limit=1&stat=false&verification=false&files=false",
+                self.repo_api_base_url(repo)?
             ),
             None,
         )?;
-        compared_commits(&compare)
-            .map_err(|error| ForgejoError::new(format!("invalid Forgejo response: {error}")))
+        match commits {
+            Value::Array(commits) => Ok(!commits.is_empty()),
+            _ => Err(ForgejoError::new(
+                "invalid Forgejo response: the commit list isn't a list",
+            )),
+        }
     }
 
     /// Every review on a PR. Forgejo pages reviews before it hides other users' pending ones,
@@ -1650,51 +1654,32 @@ mod tests {
     }
 
     #[test]
-    fn branch_commits_refuse_a_list_shorter_than_its_count() -> TestResult {
-        let (host, handle) = start_fake_server(vec![FakeResponse::json(
-            r#"{"total_commits":3,"commits":[{"sha":"h","parents":[{"sha":"o"}]}]}"#,
-        )])?;
-        let client = ForgejoClient::new(None).with_scheme("http");
-        let repo = RepoRef::new(host, "owner", "repo");
-        let result = client.branch_commits(&repo, "main", "feature");
-        finish_fake_server(handle)?;
-        assert!(
-            result.is_err(),
-            "a cut list would hide the commit the base hangs from"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn branch_commits_list_the_head_s_commits_with_their_parents() -> TestResult {
+    fn head_lacks_base_reads_one_commit_by_sha_and_refuses_names() -> TestResult {
+        const BASE: &str = "b000000000000000000000000000000000000000";
+        const HEAD: &str = "a000000000000000000000000000000000000000";
         let (host, handle) = start_fake_server(vec![
-            FakeResponse::json(
-                r#"{"total_commits":2,"commits":[{"sha":"m","parents":[{"sha":"h"},{"sha":"b"}]},{"sha":"h","parents":[{"sha":"o"}]}]}"#,
-            ),
+            FakeResponse::json(r#"[{"sha":"b000000000000000000000000000000000000000"}]"#),
+            FakeResponse::json("[]"),
             FakeResponse::status(404, "Not Found", "{}"),
         ])?;
         let client = ForgejoClient::new(None).with_scheme("http");
         let repo = RepoRef::new(host, "owner", "repo");
-        let commits = client.branch_commits(&repo, "main", "release/1.0")?;
-        let refused = client.branch_commits(&repo, "main", "gone");
+        let behind = client.head_lacks_base(&repo, BASE, HEAD)?;
+        let holds = client.head_lacks_base(&repo, HEAD, BASE)?;
+        let missing = client.head_lacks_base(&repo, BASE, HEAD);
+        let named = client.head_lacks_base(&repo, "main", HEAD);
         let requests = finish_fake_server(handle)?;
-        assert_eq!(
-            commits,
-            [
-                ComparedCommit {
-                    sha: "m".into(),
-                    parents: vec!["h".into(), "b".into()]
-                },
-                ComparedCommit {
-                    sha: "h".into(),
-                    parents: vec!["o".into()]
-                },
-            ]
-        );
-        assert_eq!(refused.expect_err("no compare").status(), Some(404));
+        assert!(behind);
+        assert!(!holds);
+        assert_eq!(missing.expect_err("no commit").status(), Some(404));
+        assert!(named.is_err(), "a name is never sent");
+        assert_eq!(requests.len(), 3);
         assert_eq!(
             requests[0].request_line,
-            "GET /api/v1/repos/owner/repo/compare/main...release/1.0?files=false&verification=false HTTP/1.1"
+            format!(
+                "GET /api/v1/repos/owner/repo/commits?sha={BASE}&not={HEAD}&limit=1&stat=false\
+                 &verification=false&files=false HTTP/1.1"
+            )
         );
         Ok(())
     }

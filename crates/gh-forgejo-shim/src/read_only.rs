@@ -7,8 +7,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use fga_core::forgejo::{
-    full_commit_id, head_holds_base, named_like_a_ref, Branch, BranchSummary, CommitStatus,
-    Protection, PullRequest, Review,
+    full_commit_id, named_like_a_ref, Branch, BranchSummary, CommitStatus, Protection, PullRequest,
+    Review,
 };
 use fga_core::map::{self, MergeStateStatus, MergeableState, PullRequestState};
 use serde_json::{json, Value};
@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 use crate::config::{self, EnvMap};
 use crate::external::{git_output, git_run, open_web_url, GitRunResult};
 use crate::forgejo::{
-    ComparedCommit, CreateIssueRequest, CreatePullRequest, ForgejoClient, ForgejoResult,
-    ListIssuesOptions, RepoRef as ForgejoRepoRef,
+    CreateIssueRequest, CreatePullRequest, ForgejoClient, ForgejoResult, ListIssuesOptions,
+    RepoRef as ForgejoRepoRef,
 };
 use crate::normalize::{
     filter_fields, filter_issue_fields, filter_repo_fields, normalize_issue, normalize_pull,
@@ -67,12 +67,8 @@ trait ForgejoApi {
         repo: &ForgejoRepoRef,
         branch: &str,
     ) -> ForgejoResult<Option<BranchSummary>>;
-    fn branch_commits(
-        &self,
-        repo: &ForgejoRepoRef,
-        base: &str,
-        head: &str,
-    ) -> ForgejoResult<Vec<ComparedCommit>>;
+    fn head_lacks_base(&self, repo: &ForgejoRepoRef, base: &str, head: &str)
+        -> ForgejoResult<bool>;
     fn list_pull_reviews(&self, repo: &ForgejoRepoRef, number: u64) -> ForgejoResult<Vec<Review>>;
     fn get_pull_diff(
         &self,
@@ -178,13 +174,13 @@ impl ForgejoApi for ForgejoClient {
         ForgejoClient::get_branch_summary(self, repo, branch)
     }
 
-    fn branch_commits(
+    fn head_lacks_base(
         &self,
         repo: &ForgejoRepoRef,
         base: &str,
         head: &str,
-    ) -> ForgejoResult<Vec<ComparedCommit>> {
-        ForgejoClient::branch_commits(self, repo, base, head)
+    ) -> ForgejoResult<bool> {
+        ForgejoClient::head_lacks_base(self, repo, base, head)
     }
 
     fn list_pull_reviews(&self, repo: &ForgejoRepoRef, number: u64) -> ForgejoResult<Vec<Review>> {
@@ -2612,21 +2608,15 @@ impl<'a> PullEnricher<'a> {
         let protection = self.protection(&source.base.ref_name)?;
         let behind = match &protection {
             Some(p) if p.block_on_outdated_branch => {
-                // `head_holds_base` keeps the answer to the commits whose checks were read, whatever
-                // the names resolved to. Branch names, not SHAs, keep a ref named like a SHA out
-                // of the compare. A head from another repository has no branch here to name.
-                if !self.holds_branch(&source.head) || named_like_a_ref(&source.base.ref_name) {
+                // A head from another repository still reads UNKNOWN, as it did when this check
+                // compared branch names.
+                if !self.holds_branch(&source.head) {
                     return Ok(MergeStateStatus::Unknown);
                 }
-                let commits = self.client.branch_commits(
-                    self.repo,
-                    &source.base.ref_name,
-                    &source.head.ref_name,
-                )?;
-                match head_holds_base(&commits, &source.head.sha, &source.base.sha) {
-                    Some(holds) => !holds,
-                    None => return Ok(MergeStateStatus::Unknown),
-                }
+                // By the SHAs whose checks were read, so a branch moved since, or a ref named
+                // like either SHA, can't change the answer.
+                self.client
+                    .head_lacks_base(self.repo, &source.base.sha, &source.head.sha)?
             }
             _ => false,
         };
@@ -2649,7 +2639,7 @@ impl<'a> PullEnricher<'a> {
         ))
     }
 
-    /// Whether `branch` lives in this repository, so the compare can name it.
+    /// Whether `branch` lives in this repository.
     fn holds_branch(&self, branch: &Branch) -> bool {
         branch.lives_in(&self.repo.owner, &self.repo.repo)
     }
@@ -3075,10 +3065,8 @@ mod tests {
         branch_summary: Option<Value>,
         /// Whether the base has commits the head lacks.
         behind: bool,
-        /// The compare's commits, as `(sha, parents)`, in place of the one `behind` implies.
-        compared: Option<Vec<(&'static str, Vec<&'static str>)>>,
-        /// Whether the forge can't make the compare.
-        compare_fails: bool,
+        /// Whether the forge can't find a commit the behind check names.
+        behind_read_fails: bool,
         /// Whether reading the head's statuses fails, as when the API can't be reached.
         statuses_fail: bool,
         reviews: Vec<Value>,
@@ -3120,8 +3108,7 @@ mod tests {
                 protections_forbidden: false,
                 branch_summary: None,
                 behind: false,
-                compared: None,
-                compare_fails: false,
+                behind_read_fails: false,
                 statuses_fail: false,
                 reviews: Vec::new(),
                 merge_reads: RefCell::new(Vec::new()),
@@ -3299,33 +3286,22 @@ mod tests {
                 .map(|summary| serde_json::from_value(summary).expect("valid branch summary")))
         }
 
-        fn branch_commits(
+        fn head_lacks_base(
             &self,
             _repo: &ForgejoRepoRef,
             base: &str,
             head: &str,
-        ) -> ForgejoResult<Vec<ComparedCommit>> {
-            self.merge_reads.borrow_mut().push("compare");
-            assert_eq!((base, head), ("main", "feature"));
-            if self.compare_fails {
+        ) -> ForgejoResult<bool> {
+            self.merge_reads.borrow_mut().push("commits");
+            // Only the PR's own commits, whose checks were read, may decide it.
+            assert_eq!((base, head), (BASE_SHA, HEAD_SHA));
+            if self.behind_read_fails {
                 return Err(ForgejoError::http(
                     404,
                     "Forgejo API returned HTTP 404: not found",
                 ));
             }
-            // The head's one commit sits on the base commit, or on an older one when behind.
-            let parent = if self.behind { "0ld0ld" } else { BASE_SHA };
-            let compared = self
-                .compared
-                .clone()
-                .unwrap_or_else(|| vec![(HEAD_SHA, vec![parent])]);
-            Ok(compared
-                .into_iter()
-                .map(|(sha, parents)| ComparedCommit {
-                    sha: sha.to_string(),
-                    parents: parents.into_iter().map(str::to_string).collect(),
-                })
-                .collect())
+            Ok(self.behind)
         }
 
         fn list_pull_reviews(
@@ -4428,7 +4404,7 @@ mod tests {
         assert_eq!(merge_state_of(&client), "BEHIND");
         assert_eq!(
             *client.merge_reads.borrow(),
-            ["statuses", "repo", "branch_protections", "compare"]
+            ["statuses", "repo", "branch_protections", "commits"]
         );
     }
 
@@ -4589,7 +4565,7 @@ mod tests {
 
     #[test]
     fn pr_view_reports_unknown_for_an_outdated_branch_rule_on_a_pr_from_a_fork() {
-        // The fork's branch isn't in this repository, so there is no branch name to compare.
+        // As when the check compared branch names, a head from another repository reads UNKNOWN.
         let mut pull = forgejo_pull(true);
         pull["head"]["repo"]["owner"]["login"] = json!("someone-else");
         let client = as_admin(FakeApi {
@@ -4603,14 +4579,13 @@ mod tests {
         });
 
         assert_eq!(merge_state_of(&client), "UNKNOWN");
-        assert!(!client.merge_reads.borrow().contains(&"compare"));
+        assert!(!client.merge_reads.borrow().contains(&"commits"));
     }
 
     #[test]
-    fn pr_view_reports_unknown_when_the_head_moved_before_the_compare() {
-        // The checks were read for the head the PR named, which lacks the base commit. A push
-        // then built a merge of the base on top of it, so the compare sees a branch that holds
-        // the base, but not on the commit whose checks were read.
+    fn pr_view_never_reads_behind_when_the_base_moved_on_to_a_commit_the_head_holds() {
+        // The PR was read with base B. The base branch then moved on to C, built on B, so a
+        // compare of the branches would list only the head H, built on C. H holds B.
         let client = as_admin(FakeApi {
             pulls: vec![forgejo_pull(true)],
             check_statuses: vec![check_status("success")],
@@ -4618,59 +4593,15 @@ mod tests {
                 block_on_outdated_branch: true,
                 ..Protection::default()
             }),
-            compared: Some(vec![
-                (
-                    "ffff00ffff00ffff00ffff00ffff00ffff00ffff",
-                    vec![HEAD_SHA, BASE_SHA],
-                ),
-                (HEAD_SHA, vec!["0ld0ld"]),
-            ]),
             ..FakeApi::default()
         });
 
-        assert_eq!(merge_state_of(&client), "UNKNOWN");
-    }
-
-    #[test]
-    fn pr_view_reports_unknown_when_the_compare_lists_commits_outside_the_head_s_history() {
-        // The branches moved while Forgejo built the compare: the head is back on the commit
-        // whose checks were read, but the list also holds a later base commit built on the
-        // base commit, which the head itself lacks.
-        let client = as_admin(FakeApi {
-            pulls: vec![forgejo_pull(true)],
-            check_statuses: vec![check_status("success")],
-            protection: main_rule(Protection {
-                block_on_outdated_branch: true,
-                ..Protection::default()
-            }),
-            compared: Some(vec![
-                ("eeee00eeee00eeee00eeee00eeee00eeee00eeee", vec![BASE_SHA]),
-                (BASE_SHA, vec!["0ld0ld"]),
-                (HEAD_SHA, vec!["0ld0ld"]),
-            ]),
-            ..FakeApi::default()
-        });
-
-        assert_eq!(merge_state_of(&client), "UNKNOWN");
-    }
-
-    #[test]
-    fn pr_view_reports_unknown_when_the_compare_misses_the_head_whose_checks_were_read() {
-        let client = as_admin(FakeApi {
-            pulls: vec![forgejo_pull(true)],
-            check_statuses: vec![check_status("success")],
-            protection: main_rule(Protection {
-                block_on_outdated_branch: true,
-                ..Protection::default()
-            }),
-            compared: Some(vec![(
-                "ffff00ffff00ffff00ffff00ffff00ffff00ffff",
-                vec![BASE_SHA],
-            )]),
-            ..FakeApi::default()
-        });
-
-        assert_eq!(merge_state_of(&client), "UNKNOWN");
+        // The check reads the PR's recorded base and head by SHA, never the branches' tips.
+        assert_eq!(merge_state_of(&client), "CLEAN");
+        assert_eq!(
+            *client.merge_reads.borrow(),
+            ["statuses", "repo", "branch_protections", "commits"]
+        );
     }
 
     #[test]
@@ -4689,7 +4620,7 @@ mod tests {
     }
 
     #[test]
-    fn pr_view_reports_unknown_when_the_forge_cannot_compare_head_and_base() {
+    fn pr_view_reports_unknown_when_the_forge_cannot_find_the_head_or_base_commit() {
         let client = as_admin(FakeApi {
             pulls: vec![forgejo_pull(true)],
             check_statuses: vec![check_status("success")],
@@ -4697,7 +4628,7 @@ mod tests {
                 block_on_outdated_branch: true,
                 ..Protection::default()
             }),
-            compare_fails: true,
+            behind_read_fails: true,
             ..FakeApi::default()
         });
 
