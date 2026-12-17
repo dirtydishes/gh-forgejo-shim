@@ -12,8 +12,8 @@ use crate::invocation::Invocation;
 use crate::read_only;
 use crate::repo::{
     command_position, command_word, detect_repo, detect_repo_by_own_host, expand_alias,
-    gh_command_word, gh_hostname, user_gh_aliases_unreadable, user_gh_config_dir,
-    user_gh_hosts_unreadable, Checkout, GhHosts, RepoRef,
+    gh_command_word, gh_hostname, subcommand_position, user_gh_aliases_unreadable,
+    user_gh_config_dir, user_gh_hosts_unreadable, Checkout, GhHosts, RepoRef,
 };
 use crate::trace;
 
@@ -489,10 +489,11 @@ fn secret_takes_base_repo(words: &[String]) -> bool {
     let Some(at) = command_position(words).filter(|&at| words[at] == "secret") else {
         return false;
     };
-    // `gh secret` alone prints the group's help; any word after it may name a subcommand.
-    if !words[at + 1..].iter().any(|word| !word.starts_with('-')) {
+    // cobra runs a subcommand only when it finds one, where `secret`'s own `--help` is the one
+    // long flag that takes no value; `gh secret` alone prints the group's help.
+    let Some(sub) = subcommand_position(words, at, &["help"]) else {
         return false;
-    }
+    };
     let (mut org, mut user, mut help, mut repo) = (String::new(), false, false, false);
     let mut set = |name: &str, value: &str| match name {
         "org" => org = value.to_string(),
@@ -502,7 +503,13 @@ fn secret_takes_base_repo(words: &[String]) -> bool {
         "repo" => repo = true,
         _ => {}
     };
-    let mut rest = words.iter();
+    // pflag reads every word but the two command words, which cobra removes first
+    // (`argsMinusFirstX`): a cluster such as `-ub` before `set` takes no value from it.
+    let mut rest = words
+        .iter()
+        .enumerate()
+        .filter(|&(position, _)| position != at && position != sub)
+        .map(|(_, word)| word);
     while let Some(word) = rest.next() {
         if word == "--" {
             break;
@@ -1867,6 +1874,11 @@ mod tests {
             &["secret", "remove", "K"],
             &["secret", "list"],
             &["secret", "--app", "actions", "set", "K"],
+            // pflag never sees the `secret` and subcommand words, so a cluster before one doesn't
+            // take it as a value (opus-r2#1).
+            &["secret", "-ub", "set", "--repo", "K", "--user=false"],
+            &["-uo", "secret", "set", "", "K", "--user=false"],
+            &["-ub", "secret", "set", "-h", "K", "--user=false"],
         ] {
             assert!(takes(args), "{args:?}");
         }
