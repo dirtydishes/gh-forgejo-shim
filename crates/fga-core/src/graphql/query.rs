@@ -66,7 +66,7 @@ impl Query {
     /// T3 Code adds `rateLimit{cost}` to every query it sends. Nullable, as on GitHub.
     async fn rate_limit(
         &self,
-        #[graphql(name = "dryRun", default = false)] _dry_run: bool,
+        #[graphql(name = "dryRun", default_with = "Some(false)")] _dry_run: Option<bool>,
     ) -> Option<RateLimit> {
         let reset =
             time::OffsetDateTime::now_utc().replace_nanosecond(0).ok()? + time::Duration::HOUR;
