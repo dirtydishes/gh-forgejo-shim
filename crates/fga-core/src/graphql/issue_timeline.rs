@@ -52,6 +52,30 @@ pub(super) struct Window {
     pub after: Option<String>,
     pub before: Option<String>,
 }
+impl Window {
+    /// GitHub's rule for every connection it pages: name a page size, of at most 100.
+    pub(super) fn bounded(&self) -> async_graphql::Result<()> {
+        if self.first.or(self.last).is_none() {
+            return Err(
+                "You must provide a `first` or `last` value to properly paginate the \
+                 `timelineItems` connection."
+                    .into(),
+            );
+        }
+        if let Some(over) = [self.first, self.last]
+            .into_iter()
+            .flatten()
+            .find(|n| *n > 100)
+        {
+            return Err(format!(
+                "Requesting {over} records on the `timelineItems` connection exceeds the limit \
+                 of 100 records."
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
 
 #[derive(SimpleObject)]
 pub struct ClosedEvent {
@@ -202,27 +226,8 @@ pub(super) async fn issue_timeline_items(
                 .into(),
         );
     }
-    // GitHub's rule for every connection it pages: name a page size, of at most 100. Each
-    // reference on the page reads its source.
-    let size = window.first.or(window.last);
-    if size.is_none() {
-        return Err(
-            "You must provide a `first` or `last` value to properly paginate the \
-                    `timelineItems` connection."
-                .into(),
-        );
-    }
-    if let Some(over) = [window.first, window.last]
-        .into_iter()
-        .flatten()
-        .find(|n| *n > 100)
-    {
-        return Err(format!(
-            "Requesting {over} records on the `timelineItems` connection exceeds the limit of \
-             100 records."
-        )
-        .into());
-    }
+    // Each reference on the page reads its source.
+    window.bounded()?;
     let session = ctx.data_unchecked::<forgejo::Session>();
     let events: Vec<(Kind, forgejo::TimelineEvent)> = session
         .timeline(&issue.owner, &issue.repo, issue.source.number)
