@@ -485,13 +485,15 @@ returns GitHub's empty or null value, never an error.
 | `comments(orderBy: {field: UPDATED_AT})` | by `updated_at` as a time, not as text (Forgejo writes the server's own offset, which moves with daylight saving), falling back to `created_at` |
 | `IssueComment.lastEditedAt` | `updated_at` when it differs from `created_at`, else null |
 | `PullRequestReview.lastEditedAt` | null: Forgejo's review `updated_at` also moves on a dismissal or a change to its code comments |
+| `PullRequestReviewComment.lastEditedAt` | `updated_at` when it differs from `created_at` and the head is still the review's commit, else null: once a push moves the head, Forgejo may have moved the time when it marked the comment's line changed |
+| `PullRequestReviewComment.isMinimized` | false: Forgejo can't hide a comment |
 | `viewerDidAuthor` | the viewer wrote the pull request |
 | `viewerCanUpdateBranch` | false: the gateway doesn't serve `updatePullRequestBranch` |
 | `Repository.autoMergeAllowed` | true: Forgejo has no switch for it, and anyone who may merge can schedule a merge |
 | `Team.combinedSlug`, `avatarUrl` | `org/team`; null, as Forgejo teams have no avatar |
 | `PullRequest.stack`, `stackEntry` | null: Forgejo has no stacked pull requests |
 | `PullRequest.isInMergeQueue`, `mergeQueueEntry` | Forgejo has no merge queue, so `isInMergeQueue` is false and `mergeQueueEntry` is null |
-| `timelineItems(itemTypes:)` | merge queue events only, and always none, since Forgejo has no merge queue. Any other kind, or no `itemTypes` (absent or empty), is an error rather than an empty timeline the pull request may not have |
+| `timelineItems(itemTypes:)` | merge queue events, always none, since Forgejo has no merge queue; and `REVIEW_DISMISSED_EVENT`, from the timeline's `dismiss_review` events, oldest first. A dismissal's `dismissalMessage` is the event's text (null when empty), and its `review` is the review `reviews` lists under the same `id`, null once Forgejo no longer lists it. A page of dismissals names `first` or `last`, of at most 100, and takes no `since` or `skip`. Without `read:issue` the pull request reads as having none. Any other kind, or no `itemTypes` (absent or empty), is an error rather than an empty timeline the pull request may not have |
 | `Issue.timelineItems(itemTypes:)` | the issue's timeline: `close` and `reopen`; `label` (body `1` adds, empty removes; a deleted label's event is left out); `assignees` (`removed_assignee` unassigns); `change_title`; `issue_ref`, `pull_ref` and `comment_ref` as `CrossReferencedEvent`, whose `source` is the issue or PR read under the caller's token, a null node when it can't be read. Those eight kinds only: any other, or none named, is an error. A page names `first` or `last`, of at most 100 |
 | `Issue.reactionGroups`, `IssueComment.reactionGroups` | Forgejo's reactions (`issues/{n}/reactions`, `issues/comments/{id}/reactions`) in GitHub's eight groups, with `reactors` and `viewerHasReacted`. Reactions GitHub has no content for are left out. One request reads at most 250 reaction lists or reference sources (`MAX_REQUEST_ITEM_READS`), eight at a time, and the rest read as null |
 | `Issue.viewerCanUpdate`, `viewerCanClose`, `viewerCanReopen` | the viewer wrote the issue or may push to the repository, which isn't archived |
