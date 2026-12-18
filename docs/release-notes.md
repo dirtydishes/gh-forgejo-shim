@@ -1,3 +1,11 @@
+# gh-forgejo-shim v0.7.6
+
+## What's fixed
+
+- **T3 Code 0.1.17 reads pull requests again.** The gateway now answers the review comment edit times and review dismissals T3 Code 0.1.17 asks for at the start of every pull request read. ([#430](https://github.com/dirtydishes/gh-forgejo-shim/pull/430))
+
+The v0.7.5 notes follow.
+
 # gh-forgejo-shim v0.7.5
 
 ## What's fixed
