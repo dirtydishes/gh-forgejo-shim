@@ -485,7 +485,7 @@ returns GitHub's empty or null value, never an error.
 | `comments(orderBy: {field: UPDATED_AT})` | by `updated_at` as a time, not as text (Forgejo writes the server's own offset, which moves with daylight saving), falling back to `created_at` |
 | `IssueComment.lastEditedAt` | `updated_at` when it differs from `created_at`, else null |
 | `PullRequestReview.lastEditedAt` | null: Forgejo's review `updated_at` also moves on a dismissal or a change to its code comments |
-| `PullRequestReviewComment.lastEditedAt` | `updated_at` when it differs from `created_at` and the head is still the review's commit, else null: once a push moves the head, Forgejo may have moved the time when it marked the comment's line changed |
+| `PullRequestReviewComment.lastEditedAt` | null: Forgejo moves a code comment's `updated_at` when its text is edited and also when a push marks its line changed, and its API doesn't say which. No head commit tells them apart, since a pending review's comment can be marked before the review is submitted on the new head, and a force-push can bring the head back |
 | `PullRequestReviewComment.isMinimized` | false: Forgejo can't hide a comment |
 | `viewerDidAuthor` | the viewer wrote the pull request |
 | `viewerCanUpdateBranch` | false: the gateway doesn't serve `updatePullRequestBranch` |
