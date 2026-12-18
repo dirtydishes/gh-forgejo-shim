@@ -140,7 +140,7 @@ pub(super) async fn timeline_items(
         page_count: i32::try_from(p.nodes.len()).unwrap_or(i32::MAX),
         nodes: Some(p.nodes.into_iter().map(Some).collect()),
         total_count: p.total,
-        filtered_count: p.total,
+        filtered_count: p.filtered,
         page_info: p.info,
     })
 }

@@ -13,6 +13,9 @@ pub struct PageInfo {
 pub struct Page<T> {
     pub nodes: Vec<T>,
     pub total: i32,
+    /// The items between the `after` and `before` cursors, before `first` and `last` slice them:
+    /// GitHub's `filteredCount`.
+    pub filtered: i32,
     pub info: PageInfo,
 }
 
@@ -46,6 +49,7 @@ pub fn page<T>(
         .unwrap_or(items.len())
         .min(items.len())
         .max(start);
+    let filtered = i32::try_from(end - start).unwrap_or(i32::MAX);
     if let Some(first) = first {
         end = end.min(start.saturating_add(first as usize));
     }
@@ -56,6 +60,7 @@ pub fn page<T>(
     Ok(Page {
         nodes: items.into_iter().skip(start).take(end - start).collect(),
         total,
+        filtered,
         info: PageInfo {
             has_next_page: end < total as usize,
             has_previous_page: start > 0,
@@ -134,4 +139,20 @@ pub struct SearchResultItemConnection {
     pub edges: Option<Vec<Option<SearchResultItemEdge>>>,
     pub issue_count: i32,
     pub page_info: PageInfo,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GitHub's `filteredCount` counts what lies between the cursors; `first` and `last` then
+    /// slice the page.
+    #[test]
+    fn the_filtered_count_is_taken_between_the_cursors() {
+        let cursor = |n: usize| Some(STANDARD.encode(format!("fga:cursor:{n}")));
+        let p = page((0..10).collect(), Some(2), None, cursor(2), cursor(8)).unwrap();
+        assert_eq!((p.total, p.filtered, p.nodes), (10, 5, vec![3, 4]));
+        let p = page((0..10).collect(), None, Some(1), None, None).unwrap();
+        assert_eq!((p.total, p.filtered, p.nodes), (10, 10, vec![9]));
+    }
 }

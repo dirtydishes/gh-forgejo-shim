@@ -255,7 +255,7 @@ pub(super) async fn issue_timeline_items(
     Ok(IssueTimelineItemsConnection {
         nodes: Some(nodes),
         total_count: p.total,
-        filtered_count: p.total,
+        filtered_count: p.filtered,
         page_count,
         page_info: p.info,
     })
