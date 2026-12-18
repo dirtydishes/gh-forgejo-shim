@@ -764,6 +764,8 @@ async fn the_conversation_read_answers_every_section() {
     let dismissed = &reviews[0];
     assert_eq!(dismissed["state"], "DISMISSED");
     assert_eq!(dismissed["body"], "");
+    // T3 Code shows a review only with a submission time.
+    assert_eq!(dismissed["submittedAt"], "2026-11-02T00:00:00Z");
 
     // The dismissal names the review by the ID `reviews` gives it, which T3 Code matches to show
     // the dismissal message in place of the empty body.
