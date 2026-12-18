@@ -228,7 +228,10 @@ To clear it, run `gh pr merge --auto` again. The gateway tries the merge at once
 Node IDs are opaque base64 strings of `fga:<Type>:<owner>/<repo>:<number|id>`, per DESIGN.md.
 `databaseId` holds the Forgejo numeric ID. `fullDatabaseId` is the same value as a string.
 `PullRequestReviewThread` and `PullRequestReviewComment` IDs identify their node within a response,
-but `node(id:)` doesn't look them up; it returns null for them.
+but `node(id:)` doesn't look them up; it returns null for them. A client can still page a thread's
+`comments` within the pull request's `reviewThreads`, but not through the thread's ID: T3 Code
+0.1.17 reads the first 10 comments of each thread with the conversation, and its document for a
+thread's later comments (`ConversationThreadComments`) doesn't validate.
 A review thread's `viewerCanResolve` and `viewerCanUnresolve` follow Forgejo's `CanMarkConversation`:
 the PR's author or a repository writer. Forgejo also lets an official reviewer without write access
 resolve a conversation; the gateway reports `false` for them, since it can't tell cheaply.
