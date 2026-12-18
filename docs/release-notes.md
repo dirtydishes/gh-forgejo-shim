@@ -61,7 +61,8 @@ This release changes the wrapper, the gateway image (`ghcr.io/dirtydishes/fga-se
 
 ## What's new
 
-- **Images in pull request descriptions show in T3 Code, private repositories included.** In server mode, the gateway fetches each image with the reader's own token and serves it from a link under `/api/v3/_fga/media/`. ([#395](https://github.com/dirtydishes/gh-forgejo-shim/pull/395))
+- **Images in pull request descriptions show in T3 Code, private repositories included.** In server mode, the gateway fetches each whole PNG, JPEG, GIF, WebP or AVIF image with the reader's own token and serves it from a link under `/api/v3/_fga/media/`. ([#395](https://github.com/dirtydishes/gh-forgejo-shim/pull/395))
+- **Text written back through the gateway gets the original image links back.** Text holding an image link the gateway can't restore is refused, with a request to read the pull request again. ([#395](https://github.com/dirtydishes/gh-forgejo-shim/pull/395))
 
 ## Known limits
 
@@ -259,6 +260,7 @@ The v0.3.0 notes follow.
 ## Known limits
 
 - **GitHub-only commands such as `gh gist` fail in a forge checkout.** Run them outside it to reach github.com. ([#231](https://github.com/dirtydishes/gh-forgejo-shim/issues/231))
+- **Without `ssh` on `PATH`, `gh pr create` refuses an SSH push through git's own SSH command.** The check can't inspect `GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand`. ([#255](https://github.com/dirtydishes/gh-forgejo-shim/issues/255))
 - **In server mode without the wrapper, a host-less `gh api` call can reach github.com.** This happens when gh is also logged in there, so install the wrapper too or have the agent pass `--hostname`. ([#265](https://github.com/dirtydishes/gh-forgejo-shim/issues/265))
 - **Forgejo can't supply some pull request data.** [MAPPING.md](gateway/MAPPING.md#11-files-review-comments-comparisons-and-contents) lists it.
 - **`gh run view --log` still fails.** ([#161](https://github.com/dirtydishes/gh-forgejo-shim/issues/161))
