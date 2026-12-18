@@ -510,9 +510,11 @@ impl PullRequest {
     async fn stack_entry(&self) -> Option<PullRequestStackEntry> {
         None
     }
+    /// The events among `itemTypes` the gateway serves ([`timeline_items`]).
     #[allow(clippy::too_many_arguments)]
     async fn timeline_items(
         &self,
+        ctx: &Context<'_>,
         after: Option<String>,
         before: Option<String>,
         first: Option<i32>,
@@ -521,8 +523,13 @@ impl PullRequest {
         since: Option<DateTime>,
         skip: Option<i32>,
     ) -> async_graphql::Result<PullRequestTimelineItemsConnection> {
-        let _ = (since, skip);
-        timeline_items(item_types, first, last, after, before)
+        let window = Window {
+            first,
+            last,
+            after,
+            before,
+        };
+        timeline_items(ctx, self, item_types, window, since, skip).await
     }
     pub(super) async fn reaction_groups(&self) -> Option<Vec<ReactionGroup>> {
         no_reactions()

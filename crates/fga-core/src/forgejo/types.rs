@@ -462,6 +462,10 @@ pub struct TimelineEvent {
     pub old_title: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub new_title: String,
+    /// A `dismiss_review` event's review, whose dismissal message is the event's `body`
+    /// (`services/pull/review.go`, `DismissReview`); 0 on other events.
+    #[serde(default)]
+    pub review_id: i64,
 }
 /// One person's reaction to an issue or a comment. Forgejo's `content` is the reaction's name, such
 /// as `+1` or `heart`, from the forge's `ALLOWED_REACTIONS`.

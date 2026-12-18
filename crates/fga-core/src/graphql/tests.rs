@@ -72,8 +72,9 @@ fn refused_by_a_limit(errors: &[ServerError]) -> bool {
 /// T3 Code's GraphQL documents, as its build renders them (`fixtures/clients/README.md`).
 const T3_DOCUMENTS: &str = "fixtures/clients/t3code-0.1.13-documents";
 const T3_0_1_16: &str = "fixtures/clients/t3code-0.1.16-documents";
-/// From 0.1.17, T3 Code adds `rateLimit{cost}` to every query it sends, and reads a Forgejo
-/// pull request with `PullRequestCoreEnterprise`.
+/// From 0.1.17, T3 Code adds `rateLimit{cost}` to every query it sends, reads a Forgejo pull
+/// request with `PullRequestCoreEnterprise`, and starts `pull_request_read` with
+/// `PullRequestConversation`.
 const T3_0_1_17: &str = "fixtures/clients/t3code-0.1.17-documents";
 
 /// The documents T3 Code sends to show a pull request, run `pull_request_read`, and poll a
@@ -107,6 +108,7 @@ async fn t3_codes_pull_request_reads_validate() {
             (T3_0_1_16, "query-PullRequestCore.graphql"),
             (T3_0_1_17, "query-PullRequestCoreEnterprise.graphql"),
             (T3_0_1_17, "query-PullRequestCheckContexts.graphql"),
+            (T3_0_1_17, "query-PullRequestConversation.graphql"),
         ])
     {
         let query = std::fs::read_to_string(root().join(dir).join(name)).expect(name);
@@ -244,6 +246,9 @@ async fn every_captured_document_is_within_the_limits() {
     let (t3, others): (Vec<String>, Vec<String>) = invalid
         .into_iter()
         .partition(|source| source.starts_with(T3_DOCUMENTS));
+    let (t3_0_1_17, others): (Vec<String>, Vec<String>) = others
+        .into_iter()
+        .partition(|source| source.starts_with(T3_0_1_17));
     assert_eq!(
         others,
         [
@@ -258,6 +263,7 @@ async fn every_captured_document_is_within_the_limits() {
         .map(|source| &source[T3_DOCUMENTS.len() + 1..])
         .collect();
     assert_eq!(t3, T3_UNSERVED);
+    assert_eq!(t3_0_1_17, [T3_0_1_17_UNSERVED]);
 }
 
 /// T3 Code's documents that name fields or mutations the gateway doesn't serve yet: review
@@ -288,12 +294,17 @@ const T3_UNSERVED: &[&str] = &[
     "query-PullRequestSourceBranch.graphql",
     "query-PullRequestSubject.graphql",
     "query-RepositoryAuthors.graphql",
-    "query-ReviewDismissals.graphql",
     "query-ReviewThreadComments.graphql",
     "query-ReviewThreadPages.graphql",
     "query-ReviewThreads.graphql",
     "query-ReviewerCandidates.graphql",
 ];
+
+/// T3 Code 0.1.17's next page of a long review thread, which looks the thread up by its node ID.
+/// The gateway has no thread lookup: `pull_request_read` shows the first 10 comments of each thread
+/// and marks it as having more.
+const T3_0_1_17_UNSERVED: &str =
+    "fixtures/clients/t3code-0.1.17-documents/query-ConversationThreadComments.graphql";
 
 /// The report's document: one issue body under many aliases. Each field costs one, so
 /// `repository` and `issue` add two to the aliases. Under the limit, the output budget still

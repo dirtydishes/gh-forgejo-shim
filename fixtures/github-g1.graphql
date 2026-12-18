@@ -794,6 +794,8 @@ type PullRequestReviewComment implements Node & Reactable {
   state: PullRequestReviewCommentState!
   pullRequestReview: PullRequestReview
   url: URI!
+  lastEditedAt: DateTime
+  isMinimized: Boolean!
   viewerCanUpdate: Boolean!
   viewerCanDelete: Boolean!
 }
@@ -877,7 +879,7 @@ enum PullRequestState {
   OPEN
 }
 
-union PullRequestTimelineItems = RemovedFromMergeQueueEvent
+union PullRequestTimelineItems = RemovedFromMergeQueueEvent | ReviewDismissedEvent
 
 type PullRequestTimelineItemsConnection {
   nodes: [PullRequestTimelineItems]
@@ -1100,6 +1102,14 @@ enum RepositoryPermission {
 }
 
 union RequestedReviewer = User | Bot | Team
+
+type ReviewDismissedEvent implements Node {
+  id: ID!
+  createdAt: DateTime!
+  actor: Actor
+  dismissalMessage: String
+  review: PullRequestReview
+}
 
 type ReviewRequest implements Node {
   requestedReviewer: RequestedReviewer

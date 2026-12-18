@@ -159,6 +159,7 @@ fn forge(state: &'static str, missed: Arc<Mutex<Vec<String>>>) -> Router {
             }),
         )
         .route("/api/v1/repos/e2e/oracle/issues/1/timeline", get(|| async { Json(json!([])) }))
+        .merge(conversations())
         .fallback(move |request: Request| {
             let missed = missed.clone();
             async move {
@@ -166,6 +167,103 @@ fn forge(state: &'static str, missed: Arc<Mutex<Vec<String>>>) -> Router {
                 (StatusCode::NOT_FOUND, Json(json!({"message":"not found"}))).into_response()
             }
         })
+}
+
+const T1: &str = "2026-11-03T00:00:00Z";
+const T2: &str = "2026-11-04T00:00:00Z";
+
+/// PRs 4, 5 and 6 hold the same conversation: a dismissed approval with no body (review 7), a
+/// change request (8) whose two code comments share a line, the second edited since, and a comment
+/// (9) made on an older commit whose code comment Forgejo has touched since. PR 4's timeline
+/// dismisses review 7, then, without a message, a review Forgejo no longer lists; PR 5's needs a
+/// scope the token lacks, and PR 6's fails.
+fn conversations() -> Router {
+    let repo = || json!({"name":"oracle","full_name":"e2e/oracle","owner":user("e2e"),"id":1});
+    let review = |id: i64, state: &str, body: &str, commit: &str, count: i64, dismissed: bool| {
+        json!({"id":id,"user":user("other"),"body":body,"state":state,"commit_id":commit,
+            "submitted_at":"2026-11-02T00:00:00Z","updated_at":T2,"dismissed":dismissed,
+            "html_url":format!("https://forge.test/e2e/oracle/pulls/4#issuecomment-{id}0"),
+            "pull_request_url":"https://forge.test/e2e/oracle/pulls/4","comments_count":count})
+    };
+    let reviews = json!([
+        review(7, "APPROVED", "", HEAD, 0, true),
+        review(8, "REQUEST_CHANGES", "Please fix", HEAD, 2, false),
+        review(9, "COMMENT", "", PARENT, 1, false),
+    ]);
+    let code = |id: i64, review: i64, updated: &str| {
+        json!({"id":id,"body":format!("c{id}"),"user":user("other"),"resolver":null,
+            "pull_request_review_id":review,"created_at":T1,"updated_at":updated,"path":"src/lib.rs",
+            "commit_id":HEAD,"original_commit_id":HEAD,"diff_hunk":"@@ -1,1 +1,1 @@\n+x",
+            "position":1,"original_position":0,
+            "html_url":format!("https://forge.test/e2e/oracle/pulls/4/files#issuecomment-{id}"),
+            "pull_request_url":"https://forge.test/e2e/oracle/pulls/4"})
+    };
+    let edited = json!([code(80, 8, T1), code(81, 8, T2)]);
+    let outdated = json!([code(90, 9, T2)]);
+    let event = |id: i64, kind: &str, review: i64, body: &str| json!({"id":id,"type":kind,"user":user("e2e"),"created_at":T2,"body":body,"review_id":review});
+    let events = json!([
+        event(100, "comment", 0, "hello"),
+        event(101, "dismiss_review", 7, "Stale approval"),
+        event(102, "close", 0, ""),
+        event(103, "dismiss_review", 77, ""),
+    ]);
+    let mut router = Router::new();
+    for number in [4, 5, 6] {
+        let path = |rest: &str| format!("/api/v1/repos/e2e/oracle/{rest}");
+        let (reviews, edited, outdated, events) = (
+            reviews.clone(),
+            edited.clone(),
+            outdated.clone(),
+            events.clone(),
+        );
+        router = router
+            .route(
+                &path(&format!("pulls/{number}")),
+                get(move || async move {
+                    Json(json!({"number":number,"title":"T","body":"","state":"open","merged":false,
+                        "draft":false,"html_url":format!("https://forge.test/e2e/oracle/pulls/{number}"),
+                        "mergeable":true,"created_at":"2026-11-01T00:00:00Z","updated_at":T2,
+                        "head":{"ref":"feat","label":"feat","sha":HEAD,"repo":repo()},
+                        "base":{"ref":"main","label":"main","sha":BASE,"repo":repo()},
+                        "user":user("e2e"),"merged_at":null,"labels":[],"requested_reviewers":[]}))
+                }),
+            )
+            .route(
+                &path(&format!("issues/{number}/comments")),
+                get(move || async move {
+                    Json(json!([{"id":11,"user":user("other"),"body":"first","created_at":T1,
+                        "updated_at":T2,"html_url":format!("https://forge.test/e2e/oracle/pulls/{number}#issuecomment-11")}]))
+                }),
+            )
+            .route(
+                &path(&format!("pulls/{number}/reviews")),
+                get(move || async move { Json(reviews) }),
+            )
+            .route(
+                &path(&format!("pulls/{number}/reviews/8/comments")),
+                get(move || async move { Json(edited) }),
+            )
+            .route(
+                &path(&format!("pulls/{number}/reviews/9/comments")),
+                get(move || async move { Json(outdated) }),
+            )
+            .route(
+                &path(&format!("issues/{number}/timeline")),
+                get(move || async move {
+                    match number {
+                        4 => Json(events).into_response(),
+                        5 => (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({"message":"token does not have at least one of required scope(s): [read:issue]"})),
+                        )
+                            .into_response(),
+                        _ => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"message":"boom"})))
+                            .into_response(),
+                    }
+                }),
+            );
+    }
+    router
 }
 
 /// Runs `name` with T3 Code's variables for a Forgejo host, as it sends them, against a forge
@@ -626,4 +724,185 @@ async fn a_parents_statuses_are_not_read() {
         "{:?}",
         missed.lock().unwrap()
     );
+}
+
+const T3_0_1_17: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/clients/t3code-0.1.17-documents"
+);
+
+fn t3_0_1_17(name: &str) -> String {
+    std::fs::read_to_string(format!("{T3_0_1_17}/{name}.graphql")).expect(name)
+}
+
+/// The first page of every section, as `pull_request_read` asks for it before anything else.
+fn conversation_variables(number: i32) -> Value {
+    json!({"owner":"e2e","name":"oracle","number":number,
+        "withComments":true,"commentsAfter":null,"withReviews":true,"reviewsAfter":null,
+        "withThreads":true,"threadsAfter":null,"withDismissals":true,"dismissalsAfter":null})
+}
+
+/// T3 Code 0.1.17's `pull_request_read` reads the conversation first, and fails the whole read
+/// when the document doesn't validate.
+#[tokio::test]
+async fn the_conversation_read_answers_every_section() {
+    let query = t3_0_1_17("query-PullRequestConversation");
+    let data = execute(
+        "PullRequestConversation",
+        &query,
+        "success",
+        conversation_variables(4),
+    )
+    .await;
+    assert!(data["rateLimit"]["cost"].as_u64().is_some(), "{data}");
+    let pr = &data["repository"]["pullRequest"];
+    let comment = &pr["comments"]["nodes"][0];
+    assert_eq!(comment["lastEditedAt"], T2);
+    assert_eq!(comment["isMinimized"], false);
+
+    let reviews = pr["reviews"]["nodes"].as_array().unwrap();
+    let dismissed = &reviews[0];
+    assert_eq!(dismissed["state"], "DISMISSED");
+    assert_eq!(dismissed["body"], "");
+
+    // The dismissal names the review by the ID `reviews` gives it, which T3 Code matches to show
+    // the dismissal message in place of the empty body.
+    let dismissals = &pr["reviewDismissals"];
+    assert_eq!(dismissals["pageInfo"]["hasNextPage"], false);
+    assert_eq!(
+        dismissals["nodes"],
+        json!([
+            {"__typename":"ReviewDismissedEvent","dismissalMessage":"Stale approval","review":{"id":dismissed["id"]}},
+            {"__typename":"ReviewDismissedEvent","dismissalMessage":null,"review":null},
+        ])
+    );
+
+    let threads = pr["reviewThreads"]["nodes"].as_array().unwrap();
+    assert_eq!(threads.len(), 2, "{threads:?}");
+    let current = &threads[0]["comments"];
+    assert_eq!(current["totalCount"], 2);
+    let edits: Vec<&Value> = current["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| &c["lastEditedAt"])
+        .collect();
+    assert_eq!(edits, [&Value::Null, &json!(T2)]);
+    assert_eq!(current["nodes"][1]["isMinimized"], false);
+    // A push since the older review may have moved the comment's time, so its edit is unknown.
+    assert_eq!(threads[1]["isOutdated"], true);
+    assert_eq!(
+        threads[1]["comments"]["nodes"][0]["lastEditedAt"],
+        Value::Null
+    );
+}
+
+/// Without `withDismissals`, the conversation reads no timeline.
+#[tokio::test]
+async fn the_conversation_read_skips_dismissals_when_asked() {
+    let query = t3_0_1_17("query-PullRequestConversation");
+    let mut variables = conversation_variables(6);
+    variables["withDismissals"] = json!(false);
+    let data = execute("PullRequestConversation", &query, "success", variables).await;
+    let pr = &data["repository"]["pullRequest"];
+    assert_eq!(pr.get("reviewDismissals"), None);
+    assert_eq!(pr["reviews"]["nodes"][0]["state"], "DISMISSED");
+}
+
+/// T3 Code pages dismissals by `endCursor`; the standalone read is its older activity view's.
+#[tokio::test]
+async fn dismissals_page_by_cursor() {
+    let page = |after: Value| async move {
+        let query = "query($after:String){repository(owner:\"e2e\",name:\"oracle\"){pullRequest(number:4){timelineItems(itemTypes:[REVIEW_DISMISSED_EVENT],first:1,after:$after){totalCount pageInfo{hasNextPage endCursor}nodes{...on ReviewDismissedEvent{id createdAt actor{login}dismissalMessage}}}}}}";
+        execute("page", query, "success", json!({"after":after})).await["repository"]["pullRequest"]
+            ["timelineItems"]
+            .clone()
+    };
+    let first = page(Value::Null).await;
+    assert_eq!(first["totalCount"], 2);
+    assert_eq!(first["pageInfo"]["hasNextPage"], true);
+    assert_eq!(first["nodes"][0]["dismissalMessage"], "Stale approval");
+    assert_eq!(first["nodes"][0]["actor"]["login"], "e2e");
+    assert_eq!(first["nodes"][0]["createdAt"], T2);
+    let second = page(first["pageInfo"]["endCursor"].clone()).await;
+    assert_eq!(second["pageInfo"]["hasNextPage"], false);
+    assert_eq!(second["nodes"][0]["dismissalMessage"], Value::Null);
+    assert_ne!(second["nodes"][0]["id"], first["nodes"][0]["id"]);
+
+    let data = execute(
+        "ReviewDismissals",
+        &t3_0_1_17("query-ReviewDismissals"),
+        "success",
+        json!({"owner":"e2e","name":"oracle","number":4,"after":null}),
+    )
+    .await;
+    let nodes = &data["repository"]["pullRequest"]["timelineItems"]["nodes"];
+    assert_eq!(nodes.as_array().unwrap().len(), 2);
+}
+
+/// Forgejo serves the timeline under `read:issue`. Without it the pull request still reads, with
+/// no dismissals, as its conversation comments read as none.
+#[tokio::test]
+async fn dismissals_read_as_none_without_the_issue_scope() {
+    let query = t3_0_1_17("query-PullRequestConversation");
+    let data = execute(
+        "PullRequestConversation",
+        &query,
+        "success",
+        conversation_variables(5),
+    )
+    .await;
+    let dismissals = &data["repository"]["pullRequest"]["reviewDismissals"];
+    assert_eq!(dismissals["nodes"], json!([]));
+    assert_eq!(dismissals["pageInfo"]["hasNextPage"], false);
+}
+
+/// A timeline Forgejo fails to send is an error, never an empty list of dismissals.
+#[tokio::test]
+async fn a_failed_timeline_read_fails_the_dismissals() {
+    let missed = Arc::new(Mutex::new(Vec::new()));
+    let response = respond_with(
+        &t3_0_1_17("query-PullRequestConversation"),
+        "success",
+        conversation_variables(6),
+        missed,
+    )
+    .await;
+    assert_eq!(response.errors.len(), 1, "{:?}", response.errors);
+    let path = serde_json::to_value(&response.errors[0].path).unwrap();
+    assert_eq!(
+        path.as_array().unwrap().last(),
+        Some(&json!("reviewDismissals"))
+    );
+}
+
+/// Dismissals follow GitHub's page size rule, and refuse what they can't apply.
+#[tokio::test]
+async fn dismissals_refuse_a_page_they_cant_serve() {
+    for (arguments, message) in [
+        ("", "You must provide a `first` or `last` value"),
+        ("first:101", "exceeds the limit of 100 records"),
+        ("first:1,skip:1", "no `since` or `skip`"),
+        (
+            "first:1,since:\"2026-11-01T00:00:00Z\"",
+            "no `since` or `skip`",
+        ),
+    ] {
+        let query = format!(
+            "{{repository(owner:\"e2e\",name:\"oracle\"){{pullRequest(number:4){{timelineItems(itemTypes:[REVIEW_DISMISSED_EVENT]{}{arguments}){{totalCount}}}}}}}}",
+            if arguments.is_empty() { "" } else { "," }
+        );
+        let response = respond(&query, Arc::new(Mutex::new(Vec::new()))).await;
+        assert_eq!(
+            response.errors.len(),
+            1,
+            "{arguments}: {:?}",
+            response.errors
+        );
+        assert!(
+            response.errors[0].message.contains(message),
+            "{arguments}: {}",
+            response.errors[0].message
+        );
+    }
 }
