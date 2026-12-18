@@ -1,3 +1,19 @@
+# gh-forgejo-shim v0.7.5
+
+## What's fixed
+
+- **T3 Code 0.1.17 loads pull requests again.** The gateway now answers the `rateLimit` field T3 Code 0.1.17 adds to every query. ([#427](https://github.com/dirtydishes/gh-forgejo-shim/pull/427))
+- **`mergeStateStatus` reports the merge state in client-only mode.** It no longer always reads `UNKNOWN`. Thanks to @TheTrustedAdvisor for reporting this. ([#373](https://github.com/dirtydishes/gh-forgejo-shim/issues/373), [#399](https://github.com/dirtydishes/gh-forgejo-shim/pull/399))
+- **`gh secret` no longer picks a repository when several remotes could be its target.** `gh secret set`, `list` and `delete` refuse and ask for `-R`, as gh does. ([#426](https://github.com/dirtydishes/gh-forgejo-shim/pull/426))
+- **`gh pr checks` and merge state read only the pull request's own commits.** A branch named like the head commit can no longer stand in for it, and a missing head or base branch reads `UNKNOWN`. ([#428](https://github.com/dirtydishes/gh-forgejo-shim/pull/428))
+- **A failed `gfj auth login` no longer prints the rejected token.** It names the HTTP status and what to check instead of repeating Forgejo's answer. ([GHSA-f2fw-47j7-f2cx](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx))
+
+## Upgrading
+
+If a failed `gfj auth login` printed your token, revoke that token in Forgejo and log in with a new one.
+
+The v0.7.4 notes follow.
+
 # gh-forgejo-shim v0.7.4
 
 ## What's fixed
