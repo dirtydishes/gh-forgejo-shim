@@ -65,6 +65,7 @@ This release changes the wrapper, the gateway image (`ghcr.io/dirtydishes/fga-se
 
 ## Known limits
 
+- **A search with a second `merged:` qualifier is refused.** GitHub doesn't narrow a search by a second one. ([#400](https://github.com/dirtydishes/gh-forgejo-shim/pull/400))
 - **Anyone who has an image link can load that image for ten minutes, without a login.** Keep the links out of proxy logs, as the step below does.
 - **Attached and reference-style images aren't served yet.** [apps.md](apps.md#t3-code) explains. ([#396](https://github.com/dirtydishes/gh-forgejo-shim/issues/396), [#398](https://github.com/dirtydishes/gh-forgejo-shim/issues/398))
 
