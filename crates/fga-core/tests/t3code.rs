@@ -789,9 +789,10 @@ async fn the_conversation_read_answers_every_section() {
         .iter()
         .map(|c| &c["lastEditedAt"])
         .collect();
-    assert_eq!(edits, [&Value::Null, &json!(T2)]);
+    // Forgejo moves a code comment's time when a push marks its line changed, and its API can't
+    // tell that from an edit, even with the head back on the review's commit: never an edit time.
+    assert_eq!(edits, [&Value::Null, &Value::Null]);
     assert_eq!(current["nodes"][1]["isMinimized"], false);
-    // A push since the older review may have moved the comment's time, so its edit is unknown.
     assert_eq!(threads[1]["isOutdated"], true);
     assert_eq!(
         threads[1]["comments"]["nodes"][0]["lastEditedAt"],

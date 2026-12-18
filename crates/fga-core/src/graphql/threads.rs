@@ -130,21 +130,14 @@ impl PullRequestReviewComment {
     async fn url(&self) -> Uri {
         Uri(crate::map::pull_web_url(&self.source.html_url))
     }
-    /// When the comment's text last changed. Forgejo moves a code comment's `updated_at` when its
-    /// text is edited, and also when a push changes its line and Forgejo marks it invalidated
-    /// (`UpdateCommentInvalidate`, Forgejo v15.0.0 `models/issues/comment.go:1112`); its API
-    /// doesn't say which. Resolving a conversation leaves the time alone. A push moves the head off
-    /// the review's commit, so while the head is still that commit a later time is an edit. Once
-    /// the comment is outdated, a later time may be either, and reads as null.
+    /// Null: Forgejo can't say when a code comment was edited. It moves the comment's `updated_at`
+    /// when the text is edited, and also when a push changes the commented line and it marks the
+    /// comment invalidated (`UpdateCommentInvalidate`, Forgejo v15.0.0
+    /// `models/issues/comment.go:1112`); its API carries neither the invalidation nor an edit
+    /// count. No head commit tells the two apart: a pending review's comment can be invalidated
+    /// before the review is submitted on the new head, and a force-push can bring the head back.
     async fn last_edited_at(&self) -> Option<DateTime> {
-        if self.is_outdated() {
-            return None;
-        }
-        self.source
-            .updated_at
-            .clone()
-            .filter(|updated| *updated != self.source.created_at)
-            .map(DateTime)
+        None
     }
     /// Forgejo has no way to hide a comment.
     async fn is_minimized(&self) -> bool {
