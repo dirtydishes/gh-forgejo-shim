@@ -29,6 +29,8 @@ The v0.7.3 notes follow.
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
+Only the nginx snippet changed. The wrapper and the gateway image, `ghcr.io/dirtydishes/fga-server:0.7.3`, have no other changes.
+
 ## What's fixed
 
 - **The nginx snippet's media location no longer takes a proxy host offline.** It now logs with `error_log stderr emerg;` instead of 0.7.2's `/dev/stderr` line, which failed nginx's config test in Nginx Proxy Manager. ([#412](https://github.com/dirtydishes/gh-forgejo-shim/pull/412))
@@ -47,6 +49,8 @@ The v0.7.2 notes follow.
 > **Don't paste this release's nginx media location as it stands.** Its `error_log /dev/stderr emerg;` line fails nginx's config test when nginx can't open its error output as a file. In Nginx Proxy Manager, that takes the whole proxy host offline, forge included. Use `error_log stderr emerg;` in its place, or take the fixed snippet from [v0.7.3](https://github.com/dirtydishes/gh-forgejo-shim/releases/tag/v0.7.3). Don't use `/dev/null` either, because nginx hands it to its worker user each time logs are reopened.
 >
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
+
+This release changes the wrapper, the gateway image (`ghcr.io/dirtydishes/fga-server:0.7.2`) and the nginx snippet.
 
 ## What's fixed
 
@@ -75,6 +79,8 @@ The v0.7.1 notes follow.
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
+Only the gateway changed. The wrapper ships as 0.7.1 with no CLI changes, and the gateway image is `ghcr.io/dirtydishes/fga-server:0.7.1`.
+
 ## What's fixed
 
 - **`gh pr view --comments` and `gh issue view --comments` show comment reactions.** They used to show empty reaction groups. ([#392](https://github.com/dirtydishes/gh-forgejo-shim/pull/392))
@@ -93,6 +99,8 @@ The v0.7.0 notes follow.
 
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
+
+This release changes both the wrapper and the gateway image, `ghcr.io/dirtydishes/fga-server:0.7.0`.
 
 ## What's fixed
 
@@ -119,6 +127,8 @@ The v0.6.0 notes follow.
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
+Only the wrapper changed. The gateway image ships as 0.6.0 with no changes, to keep the versions together.
+
 ## What's fixed
 
 - **A refused TLS certificate says why, not "couldn't be reached".** The message names an untrusted CA, another host's name, an expired or not-yet-valid certificate, or a revoked one. ([#329](https://github.com/dirtydishes/gh-forgejo-shim/pull/329))
@@ -136,7 +146,7 @@ The v0.5.1 notes follow.
 # gh-forgejo-shim v0.5.1
 
 > [!NOTE]
-> **Upgrade straight from 0.4.0.** 0.5.0's archives were published, but its gateway image and Homebrew formula never were. The [v0.5.0 notes](https://github.com/dirtydishes/gh-forgejo-shim/releases/tag/v0.5.0) list everything new since 0.4.0.
+> **This release publishes the gateway image and Homebrew formula that 0.5.0 lacked.** 0.5.0 published only its archives. The [v0.5.0 notes](https://github.com/dirtydishes/gh-forgejo-shim/releases/tag/v0.5.0) list everything new since 0.4.0.
 
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
@@ -151,7 +161,7 @@ The v0.5.0 notes follow.
 # gh-forgejo-shim v0.5.0
 
 > [!NOTE]
-> **Use [v0.5.1](https://github.com/dirtydishes/gh-forgejo-shim/releases/tag/v0.5.1) instead.** Only this release's archives were published. Its gateway image and Homebrew formula never were.
+> **This release changes the wrapper and the gateway, but only its archives were published.** Its gateway image and Homebrew formula never were. [v0.5.1](https://github.com/dirtydishes/gh-forgejo-shim/releases/tag/v0.5.1) published both, with these changes.
 
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
@@ -205,7 +215,7 @@ The v0.3.1 notes follow.
 # gh-forgejo-shim v0.3.1
 
 > [!IMPORTANT]
-> **This is a security release.** Upgrade the wrapper and, in server mode, the gateway image. Thanks to @pikos-apikos, who reported [#272](https://github.com/dirtydishes/gh-forgejo-shim/issues/272)–[#275](https://github.com/dirtydishes/gh-forgejo-shim/issues/275).
+> **This security release fixes both the wrapper and the gateway image.** Thanks to @pikos-apikos, who reported [#272](https://github.com/dirtydishes/gh-forgejo-shim/issues/272)–[#275](https://github.com/dirtydishes/gh-forgejo-shim/issues/275).
 
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
@@ -329,7 +339,7 @@ The v0.2.0 notes follow.
 The config file and stored tokens stay where they were, and the managed `gh` wrapper keeps working.
 
 1. Check that `gh --version` reports 2.103.3 or newer. [The full notes](https://github.com/dirtydishes/gh-forgejo-shim/blob/v0.2.0/docs/release-notes.md#what-you-need-gh-21033-or-newer) say how to get it. For a gh you built yourself, set `FJ_SHIM_ALLOW_UNKNOWN_GH=1`.
-2. Upgrade the shim. Then run `gfj bootstrap` and `gfj doctor` from inside your Forgejo checkout.
+2. After you upgrade the shim, run `gfj bootstrap` and `gfj doctor` from inside your Forgejo checkout.
 3. If you relied on a token in an `fj`, `tea` or `gitea` config file, or on a generic token variable with more than one host, run `gfj auth login HOST`. You can instead run `gfj auth import --from fj|tea` once.
 
 **Rolling back with more than one Forgejo host:** clear `FJ_SHIM_TOKEN`, `FORGEJO_TOKEN`, `GITEA_TOKEN` and `FJ_TOKEN` first. The previous version sends them to every host, so a token meant for one forge would go to another. Then follow [Rolling back](https://github.com/dirtydishes/gh-forgejo-shim/blob/v0.2.0/docs/release-notes.md#rolling-back) to recreate the managed wrapper. A host set only in a `[host."NAME"]` table loses its settings.
