@@ -85,9 +85,10 @@ request search that filters only by repository, state, head, base, author, merge
 request reads Forgejo's pull list alone, so it works with a token that
 has no issue scope, such as ChatGPT's `pr list --head … --author @me`. Labels, keywords, assignee
 and other orders read the issue list, which Forgejo serves under issue scope. A token without it
-still reads a pull request: its conversation `comments` read as none, and `autoMergeRequest` as null
-with both `viewerCan*AutoMerge` false, since Forgejo shows a scheduled merge only on the PR's
-timeline. Without `read:organization`, a repository's owner reads as a user. Each such answer logs
+still reads a pull request: its conversation `comments` and its review dismissals
+(`timelineItems(itemTypes: [REVIEW_DISMISSED_EVENT])`) read as none, and `autoMergeRequest` as null
+with both `viewerCan*AutoMerge` false, since Forgejo shows dismissals and a scheduled merge only on
+the PR's timeline. Without `read:organization`, a repository's owner reads as a user. Each such answer logs
 one warning per scope (see [token scopes](../../README.md#token-scopes)). Forgejo's other errors
 stay errors. The [trimmed GitHub SDL](../../fixtures/github-g1.graphql) pins the
 source commit and checksum. Its contract test checks type kinds, fields, nullability, arguments,
