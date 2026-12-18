@@ -72,7 +72,8 @@ This release changes the wrapper, the gateway image (`ghcr.io/dirtydishes/fga-se
 
 ## Upgrading
 
-In server mode, add the snippet's new media location to your proxy, with the fix from the warning above. In Nginx Proxy Manager, it goes in the host's **Advanced** field. The location keeps image links out of the proxy's logs.
+1. In server mode, update both the wrapper and the gateway to 0.7.5 or later. The gateway serves the image links, and the wrapper needs the login fix.
+2. Add the snippet's new media location to your proxy, with the fix from the warning above. In Nginx Proxy Manager, it goes in the host's **Advanced** field. The location keeps image links out of the proxy's logs.
 
 The v0.7.1 notes follow.
 
@@ -81,7 +82,7 @@ The v0.7.1 notes follow.
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
-Only the gateway changed. The wrapper ships as 0.7.1 with no CLI changes, and the gateway image is `ghcr.io/dirtydishes/fga-server:0.7.1`.
+Only the gateway changed. The wrapper ships as 0.7.1 with no CLI changes, and the gateway image is `ghcr.io/dirtydishes/fga-server:0.7.1`. In server mode, update both the wrapper and the gateway to 0.7.5 or later.
 
 ## What's fixed
 
@@ -102,7 +103,7 @@ The v0.7.0 notes follow.
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
-This release changes both the wrapper and the gateway image, `ghcr.io/dirtydishes/fga-server:0.7.0`.
+This release changes both the wrapper and the gateway image, `ghcr.io/dirtydishes/fga-server:0.7.0`. In server mode, update both the wrapper and the gateway to 0.7.5 or later.
 
 ## What's fixed
 
@@ -153,6 +154,8 @@ The v0.5.1 notes follow.
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
+In server mode, update both the wrapper and the gateway to 0.7.5 or later.
+
 ## What's new
 
 - **Every dependency is current, on Rust 1.99.1.** The build drops the unused `ureq` crate and its older root certificates, and TLS still uses `rustls` with the bundled roots.
@@ -167,6 +170,8 @@ The v0.5.0 notes follow.
 
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
+
+In server mode, update both the wrapper and the gateway to 0.7.5 or later.
 
 ## What's fixed
 
@@ -210,6 +215,8 @@ The v0.4.0 notes follow.
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
+In server mode, update both the wrapper and the gateway to 0.7.5 or later.
+
 ## What's fixed
 
 - **Branch names with a slash work in server mode.** Comparing `main...feature/topic` and GraphQL `object(expression: "feature/topic")` used to return a 404 or null. ([#263](https://github.com/dirtydishes/gh-forgejo-shim/issues/263))
@@ -223,6 +230,8 @@ The v0.3.1 notes follow.
 
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
+
+In server mode, update both the wrapper and the gateway to 0.7.5 or later.
 
 ## What's fixed
 
@@ -241,6 +250,8 @@ The v0.3.0 notes follow.
 
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
+
+In server mode, update both the wrapper and the gateway to 0.7.5 or later.
 
 ## What's fixed
 
@@ -290,6 +301,8 @@ The v0.2.1 notes follow.
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
+In server mode, update both the wrapper and the gateway to 0.7.5 or later.
+
 ## What's fixed
 
 - **Linux downloads run on systems with glibc 2.34 or newer.** v0.2.0's needed glibc 2.39, so they didn't start on Ubuntu 22.04, Debian 12 or RHEL 9.
@@ -308,6 +321,8 @@ The v0.2.0 notes follow.
 
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
+
+In server mode, update both the wrapper and the gateway to 0.7.5 or later.
 
 ## What's new
 
