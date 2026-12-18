@@ -26,6 +26,9 @@ The v0.7.3 notes follow.
 
 # gh-forgejo-shim v0.7.3
 
+> [!WARNING]
+> **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
+
 ## What's fixed
 
 - **The nginx snippet's media location no longer takes a proxy host offline.** It now logs with `error_log stderr emerg;` instead of 0.7.2's `/dev/stderr` line, which failed nginx's config test in Nginx Proxy Manager. ([#412](https://github.com/dirtydishes/gh-forgejo-shim/pull/412))
@@ -42,6 +45,8 @@ The v0.7.2 notes follow.
 
 > [!WARNING]
 > **Don't paste this release's nginx media location as it stands.** Its `error_log /dev/stderr emerg;` line fails nginx's config test when nginx can't open its error output as a file. In Nginx Proxy Manager, that takes the whole proxy host offline, forge included. Use `error_log stderr emerg;` in its place, or take the fixed snippet from [v0.7.3](https://github.com/dirtydishes/gh-forgejo-shim/releases/tag/v0.7.3). Don't use `/dev/null` either, because nginx hands it to its worker user each time logs are reopened.
+>
+> **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
 ## What's fixed
 
@@ -67,6 +72,9 @@ The v0.7.1 notes follow.
 
 # gh-forgejo-shim v0.7.1
 
+> [!WARNING]
+> **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
+
 ## What's fixed
 
 - **`gh pr view --comments` and `gh issue view --comments` show comment reactions.** They used to show empty reaction groups. ([#392](https://github.com/dirtydishes/gh-forgejo-shim/pull/392))
@@ -82,6 +90,9 @@ The v0.7.1 notes follow.
 The v0.7.0 notes follow.
 
 # gh-forgejo-shim v0.7.0
+
+> [!WARNING]
+> **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
 ## What's fixed
 
@@ -106,7 +117,7 @@ The v0.6.0 notes follow.
 # gh-forgejo-shim v0.6.0
 
 > [!WARNING]
-> **Log in with 0.7.5 or later.** Before 0.7.5, a failed `gfj auth login` could print the rejected token, where a terminal log or an agent's chat could keep it. ([GHSA-f2fw-47j7-f2cx](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx))
+> **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
 ## What's fixed
 
@@ -127,6 +138,9 @@ The v0.5.1 notes follow.
 > [!NOTE]
 > **Upgrade straight from 0.4.0.** 0.5.0's archives were published, but its gateway image and Homebrew formula never were. The [v0.5.0 notes](https://github.com/dirtydishes/gh-forgejo-shim/releases/tag/v0.5.0) list everything new since 0.4.0.
 
+> [!WARNING]
+> **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
+
 ## What's new
 
 - **Every dependency is current, on Rust 1.99.1.** The build drops the unused `ureq` crate and its older root certificates, and TLS still uses `rustls` with the bundled roots.
@@ -138,6 +152,9 @@ The v0.5.0 notes follow.
 
 > [!NOTE]
 > **Use [v0.5.1](https://github.com/dirtydishes/gh-forgejo-shim/releases/tag/v0.5.1) instead.** Only this release's archives were published. Its gateway image and Homebrew formula never were.
+
+> [!WARNING]
+> **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
 ## What's fixed
 
@@ -176,6 +193,9 @@ The v0.4.0 notes follow.
 >
 > [telemetry.md](telemetry.md) has the details. The [public stats](https://telemetry.dirtydishes.dev/v1/stats) show only finished weeks' figures, rounded to the nearest 10.
 
+> [!WARNING]
+> **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
+
 ## What's fixed
 
 - **Branch names with a slash work in server mode.** Comparing `main...feature/topic` and GraphQL `object(expression: "feature/topic")` used to return a 404 or null. ([#263](https://github.com/dirtydishes/gh-forgejo-shim/issues/263))
@@ -186,6 +206,9 @@ The v0.3.1 notes follow.
 
 > [!IMPORTANT]
 > **This is a security release.** Upgrade the wrapper and, in server mode, the gateway image. Thanks to @pikos-apikos, who reported [#272](https://github.com/dirtydishes/gh-forgejo-shim/issues/272)–[#275](https://github.com/dirtydishes/gh-forgejo-shim/issues/275).
+
+> [!WARNING]
+> **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
 ## What's fixed
 
@@ -201,6 +224,9 @@ The v0.3.1 notes follow.
 The v0.3.0 notes follow.
 
 # gh-forgejo-shim v0.3.0
+
+> [!WARNING]
+> **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
 ## What's fixed
 
@@ -228,6 +254,9 @@ The v0.2.2 notes follow.
 
 # gh-forgejo-shim v0.2.2
 
+> [!WARNING]
+> **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
+
 ## What's fixed
 
 - **The trace docs describe redaction accurately.** Redaction misses some credential forms, so read a trace before you share it. ([#239](https://github.com/dirtydishes/gh-forgejo-shim/pull/239), [#232](https://github.com/dirtydishes/gh-forgejo-shim/issues/232), [#233](https://github.com/dirtydishes/gh-forgejo-shim/issues/233))
@@ -242,6 +271,9 @@ The v0.2.2 notes follow.
 The v0.2.1 notes follow.
 
 # gh-forgejo-shim v0.2.1
+
+> [!WARNING]
+> **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
 ## What's fixed
 
@@ -258,6 +290,9 @@ The v0.2.0 notes follow.
 
 > [!IMPORTANT]
 > **This release needs gh 2.103.3 or newer, and it reads tokens differently.** Normal commands no longer read `fj`, `tea` or `gitea` config files. `FJ_SHIM_TOKEN`, `FORGEJO_TOKEN`, `GITEA_TOKEN` and `FJ_TOKEN` count only when exactly one host is configured. Upgrading, below, has the steps.
+
+> [!WARNING]
+> **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
 
 ## What's new
 
