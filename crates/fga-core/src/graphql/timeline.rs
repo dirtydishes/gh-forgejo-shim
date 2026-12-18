@@ -5,6 +5,7 @@
 use super::*;
 use crate::{forgejo, forgejo::Session, ids::node_id};
 use async_graphql::{Context, Enum, ID, SimpleObject, Union};
+use std::{collections::HashMap, sync::Arc};
 
 /// GitHub's timeline item kinds, all of them, as clients may name any.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Enum)]
@@ -89,8 +90,8 @@ pub struct ReviewDismissedEvent {
     /// Null when the dismissal gave none: Forgejo's API takes an empty message.
     pub dismissal_message: Option<String>,
     /// The dismissed review as `PullRequest.reviews` lists it, with the same `id`; null when that
-    /// list no longer has it.
-    pub review: Option<Box<PullRequestReview>>,
+    /// list no longer has it. Every dismissal of one review shares it.
+    pub review: Option<Arc<PullRequestReview>>,
 }
 #[derive(Union)]
 pub enum PullRequestTimelineItems {
@@ -120,29 +121,60 @@ pub(super) async fn timeline_items(
     skip: Option<i32>,
 ) -> async_graphql::Result<PullRequestTimelineItemsConnection> {
     let kinds = served(item_types)?;
-    let events = if kinds.contains(&PullRequestTimelineItemsItemType::ReviewDismissedEvent) {
-        window.bounded()?;
-        if since.is_some() || skip.is_some() {
-            return Err("timelineItems takes no `since` or `skip` for review dismissals".into());
-        }
-        review_dismissals(ctx, pull).await?
-    } else {
-        Vec::new()
-    };
-    let p = page(
-        events,
+    if !kinds.contains(&PullRequestTimelineItemsItemType::ReviewDismissedEvent) {
+        let p = page(
+            Vec::<PullRequestTimelineItems>::new(),
+            window.first,
+            window.last,
+            window.after,
+            window.before,
+        )?;
+        return Ok(connection(p));
+    }
+    window.bounded()?;
+    if since.is_some() || skip.is_some() {
+        return Err("timelineItems takes no `since` or `skip` for review dismissals".into());
+    }
+    let session = ctx.data_unchecked::<Session>();
+    // The page is cut from the bare events, so only its own dismissals read their reviews.
+    let Page {
+        nodes: events,
+        total,
+        filtered,
+        info,
+    } = page(
+        review_dismissals(session, pull).await?,
         window.first,
         window.last,
         window.after,
         window.before,
     )?;
-    Ok(PullRequestTimelineItemsConnection {
+    let nodes = if events.is_empty() {
+        Vec::new()
+    } else {
+        let reviews = session
+            .reviews(&pull.owner, &pull.repo, pull.source.number)
+            .await
+            .map_err(error)?;
+        dismissal_nodes(pull, &session.viewer.login, events, reviews)
+    };
+    Ok(connection(Page {
+        nodes,
+        total,
+        filtered,
+        info,
+    }))
+}
+
+/// GitHub's counts: every item of the kinds asked for, those between the cursors, and the page's.
+fn connection(p: Page<PullRequestTimelineItems>) -> PullRequestTimelineItemsConnection {
+    PullRequestTimelineItemsConnection {
         page_count: i32::try_from(p.nodes.len()).unwrap_or(i32::MAX),
         nodes: Some(p.nodes.into_iter().map(Some).collect()),
         total_count: p.total,
         filtered_count: p.filtered,
         page_info: p.info,
-    })
+    }
 }
 
 /// The kinds asked for, when the gateway serves every one of them.
@@ -169,57 +201,66 @@ fn served(
     Ok(kinds)
 }
 
-/// Every dismissal on the pull request's timeline, oldest first, each with its review. Forgejo
-/// serves the timeline under `read:issue`: without it, the pull request reads as having none, as
-/// its conversation `comments` do, and the request logs the missing scope.
+/// Every dismissal on the pull request's timeline, oldest first. Forgejo serves the timeline under
+/// `read:issue`: without it, the pull request reads as having none, as its conversation `comments`
+/// do, and the request logs the missing scope.
 async fn review_dismissals(
-    ctx: &Context<'_>,
+    session: &Session,
     pull: &PullRequest,
-) -> async_graphql::Result<Vec<PullRequestTimelineItems>> {
-    let session = ctx.data_unchecked::<Session>();
-    let (owner, repo, number) = (&pull.owner, &pull.repo, pull.source.number);
-    let events: Vec<forgejo::TimelineEvent> = match session.timeline(owner, repo, number).await {
+) -> async_graphql::Result<Vec<forgejo::TimelineEvent>> {
+    let events = match session
+        .timeline(&pull.owner, &pull.repo, pull.source.number)
+        .await
+    {
         Ok(events) => events,
         Err(forgejo::Error::MissingScope(scope)) => {
             session.hidden(&scope);
             return Ok(Vec::new());
         }
         Err(other) => return Err(error(other)),
-    }
-    .into_iter()
-    .filter(|event| event.kind == "dismiss_review")
-    .collect();
-    if events.is_empty() {
-        return Ok(Vec::new());
-    }
-    let reviews = session.reviews(owner, repo, number).await.map_err(error)?;
-    let scope = format!("{owner}/{repo}");
+    };
     Ok(events
         .into_iter()
+        .filter(|event| event.kind == "dismiss_review")
+        .collect())
+}
+
+/// One page's dismissals, each with its review as `reviews` lists it for `viewer`. Each review a
+/// dismissal names is built once and shared by every dismissal of it.
+fn dismissal_nodes(
+    pull: &PullRequest,
+    viewer: &str,
+    events: Vec<forgejo::TimelineEvent>,
+    reviews: Vec<forgejo::Review>,
+) -> Vec<PullRequestTimelineItems> {
+    let named: std::collections::HashSet<i64> = events.iter().map(|e| e.review_id).collect();
+    let by_id: HashMap<i64, Arc<PullRequestReview>> = reviews
+        .into_iter()
+        .filter(|review| named.contains(&review.id) && listed(review, viewer))
+        .map(|source| {
+            let review = PullRequestReview {
+                owner: pull.owner.clone(),
+                repo: pull.repo.clone(),
+                number: pull.source.number,
+                head_sha: pull.source.head.sha.clone(),
+                source,
+            };
+            (review.source.id, Arc::new(review))
+        })
+        .collect();
+    let scope = format!("{}/{}", pull.owner, pull.repo);
+    events
+        .into_iter()
         .map(|event| {
-            let review = reviews
-                .iter()
-                .find(|review| {
-                    review.id == event.review_id && listed(review, &session.viewer.login)
-                })
-                .map(|source| {
-                    Box::new(PullRequestReview {
-                        source: source.clone(),
-                        owner: owner.clone(),
-                        repo: repo.clone(),
-                        number,
-                        head_sha: pull.source.head.sha.clone(),
-                    })
-                });
             PullRequestTimelineItems::ReviewDismissedEvent(ReviewDismissedEvent {
                 id: ID(node_id("ReviewDismissedEvent", &scope, event.id)),
+                review: by_id.get(&event.review_id).cloned(),
                 created_at: DateTime(event.created_at),
                 actor: Some(User(event.user).into()),
                 dismissal_message: Some(event.body).filter(|message| !message.is_empty()),
-                review,
             })
         })
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
@@ -256,5 +297,45 @@ mod tests {
         assert!(kinds(None).is_err());
         // GitHub reads an empty list as every kind.
         assert!(kinds(Some(Vec::new())).is_err());
+    }
+
+    /// Dismissals of the same review, on one page or several, share that review rather than each
+    /// carrying a copy of it.
+    #[test]
+    fn dismissals_of_one_review_share_it() {
+        let user = serde_json::json!({"id":1,"login":"e2e","full_name":"","avatar_url":""});
+        let pull: forgejo::PullRequest = serde_json::from_value(serde_json::json!({
+            "number":4,"title":"T","body":"","state":"open","merged":false,"draft":false,
+            "html_url":"","created_at":"","updated_at":"","user":user,"labels":[],
+            "head":{"ref":"feat","label":"feat","sha":"1"},"base":{"ref":"main","label":"main","sha":"2"}
+        }))
+        .unwrap();
+        let pull = PullRequest::new(pull, "e2e", "oracle");
+        let review: forgejo::Review = serde_json::from_value(serde_json::json!({
+            "id":7,"user":user,"body":"x".repeat(64),"state":"APPROVED","submitted_at":"",
+            "commit_id":"1","dismissed":true
+        }))
+        .unwrap();
+        let event = |id: i64, review_id: i64| -> forgejo::TimelineEvent {
+            serde_json::from_value(serde_json::json!({
+                "id":id,"type":"dismiss_review","created_at":"","user":user,"body":"",
+                "review_id":review_id
+            }))
+            .unwrap()
+        };
+        let events: Vec<_> = (0..20)
+            .map(|id| event(id, if id % 5 == 0 { 77 } else { 7 }))
+            .collect();
+        let nodes = dismissal_nodes(&pull, "e2e", events, vec![review]);
+        let reviews: Vec<Arc<PullRequestReview>> = nodes
+            .into_iter()
+            .filter_map(|node| match node {
+                PullRequestTimelineItems::ReviewDismissedEvent(event) => event.review,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reviews.len(), 16);
+        assert!(reviews.iter().all(|r| Arc::ptr_eq(r, &reviews[0])));
+        assert_eq!(Arc::strong_count(&reviews[0]), 16);
     }
 }
