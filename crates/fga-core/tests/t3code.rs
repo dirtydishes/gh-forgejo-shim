@@ -816,7 +816,7 @@ async fn the_conversation_read_skips_dismissals_when_asked() {
 #[tokio::test]
 async fn dismissals_page_by_cursor() {
     let page = |after: Value| async move {
-        let query = "query($after:String){repository(owner:\"e2e\",name:\"oracle\"){pullRequest(number:4){timelineItems(itemTypes:[REVIEW_DISMISSED_EVENT],first:1,after:$after){totalCount pageInfo{hasNextPage endCursor}nodes{...on ReviewDismissedEvent{id createdAt actor{login}dismissalMessage}}}}}}";
+        let query = "query($after:String){repository(owner:\"e2e\",name:\"oracle\"){pullRequest(number:4){timelineItems(itemTypes:[REVIEW_DISMISSED_EVENT],first:1,after:$after){totalCount filteredCount pageCount pageInfo{hasNextPage endCursor}nodes{...on ReviewDismissedEvent{id createdAt actor{login}dismissalMessage}}}}}}";
         execute("page", query, "success", json!({"after":after})).await["repository"]["pullRequest"]
             ["timelineItems"]
             .clone()
@@ -827,8 +827,14 @@ async fn dismissals_page_by_cursor() {
     assert_eq!(first["nodes"][0]["dismissalMessage"], "Stale approval");
     assert_eq!(first["nodes"][0]["actor"]["login"], "e2e");
     assert_eq!(first["nodes"][0]["createdAt"], T2);
+    assert_eq!(first["filteredCount"], 2);
+    assert_eq!(first["pageCount"], 1);
     let second = page(first["pageInfo"]["endCursor"].clone()).await;
     assert_eq!(second["pageInfo"]["hasNextPage"], false);
+    // GitHub counts what lies past the cursor, before `first` slices it.
+    assert_eq!(second["totalCount"], 2);
+    assert_eq!(second["filteredCount"], 1);
+    assert_eq!(second["pageCount"], 1);
     assert_eq!(second["nodes"][0]["dismissalMessage"], Value::Null);
     assert_ne!(second["nodes"][0]["id"], first["nodes"][0]["id"]);
 
