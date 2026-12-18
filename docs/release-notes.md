@@ -197,11 +197,13 @@ The v0.4.0 notes follow.
 > [!IMPORTANT]
 > **gh-forgejo-shim now sends one anonymous usage report a day, on by default.** The shim has one maintainer, and the reports help find what breaks in agents the maintainer can't test.
 >
-> A report says which agent ran `gh`, which forge answered and which GitHub features the gateway lacked. It never holds a host, repository, command, token, address, user name or install ID. The wrapper sends it in the background, so a `gh` call is never slowed or changed.
+> A report holds the shim's version, the OS and chip, and whether it ran client-only or in server mode. It names the agent that ran `gh`, from a fixed list of six. It also holds the forge's software and major version, `gh`'s version and the week of the first report. Last, it counts how often the gateway lacked a GitHub feature, by GitHub's own names.
+>
+> A report never holds a host, repository, command, token, address, user name or install ID. The wrapper sends it in the background, so a `gh` call is never slowed or changed.
 >
 > Run `gfj telemetry show` to see exactly what would be sent. To stop reports, run `gfj telemetry off`, or set `GFJ_TELEMETRY=0` or `DO_NOT_TRACK=1`. For fga-server, set `FGA_TELEMETRY=0`. Machines with `CI` set never report.
 >
-> [telemetry.md](telemetry.md) has the details. The [public stats](https://telemetry.dirtydishes.dev/v1/stats) show only finished weeks' figures, rounded to the nearest 10.
+> The counts stay private to the maintainer. The [public stats](https://telemetry.dirtydishes.dev/v1/stats) show only finished weeks' figures, one field at a time, rounded to the nearest 10. [telemetry.md](telemetry.md) has the details.
 
 > [!WARNING]
 > **In [0.2.0 through 0.7.4](https://github.com/dirtydishes/gh-forgejo-shim/security/advisories/GHSA-f2fw-47j7-f2cx), a failed `gfj auth login` could print your token.** Revoke any token it printed and use 0.7.5 or later.
