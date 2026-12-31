@@ -143,6 +143,16 @@ pub const MAX_REQUEST_ITEM_READS: usize = 250;
 /// How many of those reads one request runs at once.
 const ITEM_READ_SLOTS: usize = 8;
 
+/// What reading a pull request list's pages at once gave.
+enum Pulls {
+    Whole(Vec<serde_json::Value>),
+    /// The list changed meanwhile.
+    Changed,
+    /// Nothing can tell whether it changed: Forgejo gave no size, or listed a pull request it can't
+    /// load as null, and two nulls may be one read twice. Holds the first page.
+    Unsure(Vec<serde_json::Value>),
+}
+
 struct ItemReads {
     left: AtomicUsize,
     slots: tokio::sync::Semaphore,
@@ -1069,15 +1079,24 @@ impl Session {
         };
         let (listed, _) = self
             .memoize(key("pulls", &query(listed)), || async {
+                let mut first = Vec::new();
                 // A change while it reads is rare, and a second try costs less than reading in order.
                 for _ in 0..2 {
-                    if let Some(pulls) = self.pulls_at_once(&segments, &query(listed)).await? {
-                        return Ok((pulls.into(), None));
+                    match self.pulls_at_once(&segments, &query(listed)).await? {
+                        Pulls::Whole(pulls) => return Ok((pulls.into(), None)),
+                        Pulls::Changed => {}
+                        Pulls::Unsure(page) => {
+                            if listed == "all" {
+                                first = page;
+                            }
+                            break;
+                        }
                     }
                 }
                 let all = query("all");
                 self.memoize(key("pulls in order", &all), || async {
-                    Ok((self.pulls_in_order(&segments, &all).await?.into(), None))
+                    let pulls = self.pulls_in_order(&segments, &all, first).await?;
+                    Ok((pulls.into(), None))
                 })
                 .await
             })
@@ -1112,10 +1131,10 @@ impl Session {
         Ok((reply.json()?, reply.next, reply.total))
     }
 
-    /// A pull request list, reading the pages after the first a few at once, or `None` when it
-    /// changed meanwhile, or Forgejo gave no size: a pull request that joins or leaves the list moves
-    /// the older ones, and one that was listed all along can fall between two pages. The list is
-    /// whole when every page gives the same size and the pull requests on them add up to it.
+    /// A pull request list, reading the pages after the first a few at once. A pull request that
+    /// joins or leaves the list meanwhile moves the older ones, and one that was listed all along can
+    /// fall between two pages. The list is whole when every page gives the same size and the pull
+    /// requests on them add up to it.
     ///
     /// In a list of all, one joins only at the top, which always shows. A list of open ones has a gap:
     /// an old one reopened while it is read can hide another, as Forgejo counts a page before it
@@ -1124,18 +1143,18 @@ impl Session {
         &self,
         segments: &[&str],
         query: &[(&str, String)],
-    ) -> Result<Option<Vec<serde_json::Value>>, Error> {
+    ) -> Result<Pulls, Error> {
         let (mut pulls, next, total) = self.pull_page(segments, query, 1).await?;
         if !next.unwrap_or(pulls.len() >= PAGE_SIZE) {
-            return Ok(Some(pulls));
+            return Ok(Pulls::Whole(pulls));
         }
-        let Some(size) = total.and_then(|total| usize::try_from(total).ok()) else {
-            return Ok(None);
+        let first = pulls.len();
+        let size = total.and_then(|total| usize::try_from(total).ok());
+        let unsure = pulls.is_empty() || pulls.iter().any(serde_json::Value::is_null);
+        let (Some(size), false) = (size, unsure) else {
+            return Ok(Pulls::Unsure(pulls));
         };
-        if pulls.is_empty() {
-            return Ok(None);
-        }
-        let last = size.div_ceil(pulls.len());
+        let last = size.div_ceil(first);
         if last > MAX_PAGES {
             return Err(Error::Upstream);
         }
@@ -1149,27 +1168,36 @@ impl Session {
         while let Some(page) = rest.next().await {
             let (page, _, now) = page?;
             if now != total {
-                return Ok(None);
+                return Ok(Pulls::Changed);
+            }
+            if page.iter().any(serde_json::Value::is_null) {
+                pulls.truncate(first);
+                return Ok(Pulls::Unsure(pulls));
             }
             pulls.extend(page);
         }
-        let hidden = pulls.iter().filter(|pull| pull.is_null()).count();
         let numbers: std::collections::HashSet<i64> = pulls
             .iter()
             .filter_map(|pull| pull["number"].as_i64())
             .collect();
-        Ok((numbers.len() + hidden == size).then_some(pulls))
+        Ok(if numbers.len() == size {
+            Pulls::Whole(pulls)
+        } else {
+            Pulls::Changed
+        })
     }
 
-    /// A list of every pull request, a page at a time. One opened meanwhile can only repeat
-    /// another, and closing one moves none.
+    /// A list of every pull request, a page at a time, after its `first` page if that is read
+    /// already. One opened meanwhile can only repeat another, and closing one moves none.
     async fn pulls_in_order(
         &self,
         segments: &[&str],
         query: &[(&str, String)],
+        first: Vec<serde_json::Value>,
     ) -> Result<Vec<serde_json::Value>, Error> {
-        let mut pulls = Vec::new();
-        for page in 1..=MAX_PAGES {
+        let start = if first.is_empty() { 1 } else { 2 };
+        let mut pulls = first;
+        for page in start..=MAX_PAGES {
             let (batch, next, _) = self.pull_page(segments, query, page).await?;
             let more = next.unwrap_or(batch.len() >= PAGE_SIZE);
             pulls.extend(batch);

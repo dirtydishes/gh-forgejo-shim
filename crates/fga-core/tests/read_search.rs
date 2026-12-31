@@ -605,6 +605,10 @@ struct Moving {
     /// after a later page.
     changes: Mutex<std::collections::VecDeque<Change>>,
     changed: tokio::sync::Notify,
+    /// The pull request Forgejo can't load, which it lists as null.
+    unloadable: Option<i32>,
+    /// Whether a proxy drops Forgejo's `X-Total-Count`.
+    unsized_: bool,
     /// Each page's `state` and number, in the order asked for.
     asked: Mutex<Vec<(String, usize)>>,
     reading: AtomicUsize,
@@ -660,7 +664,11 @@ impl Moving {
             .map(|(number, open)| {
                 let mut pr = pull(*number, false);
                 pr["state"] = json!(if *open { "open" } else { "closed" });
-                pr
+                if self.unloadable == Some(*number) {
+                    Value::Null
+                } else {
+                    pr
+                }
             })
             .collect();
         if !between {
@@ -672,10 +680,12 @@ impl Moving {
         } else {
             "first"
         };
-        let headers = [
-            ("link", format!("<http://forge.test>; rel=\"{rel}\"")),
-            ("x-total-count", counted.to_string()),
-        ];
+        let mut headers = axum::http::HeaderMap::new();
+        let link = format!("<http://forge.test>; rel=\"{rel}\"");
+        headers.insert("link", link.parse().unwrap());
+        if !self.unsized_ {
+            headers.insert("x-total-count", counted.into());
+        }
         let body: Vec<Value> = listed.into_iter().skip((page - 1) * 50).take(50).collect();
         (headers, Json(json!(body)))
     }
@@ -853,4 +863,43 @@ async fn lists_in_one_request_share_a_limit() {
         assert_eq!(pulls.unwrap().len(), 430);
     }
     assert_eq!(forge.most.load(SeqCst), 8);
+}
+
+/// Two nulls may be one pull request read twice, so a list with one can't be told whole by its size.
+/// It is read in order from the page already read, as is a list that comes without a size.
+#[tokio::test]
+async fn a_list_that_cannot_be_checked_is_read_in_order() {
+    let opened = Change {
+        after: 2,
+        open: Some(151),
+        close: None,
+        between: true,
+    };
+    let forge = |unloadable, unsized_, changes: &[Change]| {
+        let forge = Moving::new((1..=150).rev().map(|n| (n, true)), changes);
+        let forge = Arc::into_inner(forge).unwrap();
+        Arc::new(Moving {
+            unloadable,
+            unsized_,
+            ..forge
+        })
+    };
+    let numbers =
+        |without: i32| -> Vec<i32> { (1..=150).rev().filter(|n| *n != without).collect() };
+    for (forge, expected) in [
+        // Page 1 ends with the null. Page 3 is read and page 2 counted, #151 opens, and page 2
+        // starts with the null again.
+        (forge(Some(101), false, &[opened]), numbers(101)),
+        (forge(None, true, &[]), numbers(0)),
+    ] {
+        let (session, task) = forge.session().await;
+        let pulls = session
+            .pull_requests("viewer", "r", "all", None, None)
+            .await;
+        task.abort();
+        let pulls: Vec<i32> = pulls.unwrap().iter().map(|pull| pull.number).collect();
+        assert_eq!(pulls, expected);
+        let asked = forge.asked();
+        assert_eq!(asked.iter().filter(|(_, page)| *page == 1).count(), 1);
+    }
 }
