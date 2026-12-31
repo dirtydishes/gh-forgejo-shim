@@ -306,11 +306,11 @@ async fn review_threads_follow_forgejo_conversations() {
     assert_eq!(
         pull["reviewThreads"],
         json!({"totalCount":2,"nodes":[
-            {"id":fga_core::ids::node_id("PullRequestReviewThread", "e2e/oracle", 70),"path":"a.rs",
+            {"id":fga_core::ids::thread_id("e2e/oracle", 1, 70),"path":"a.rs",
              "diffSide":"RIGHT","line":7,"originalLine":7,"startLine":null,
              "isResolved":false,"viewerCanResolve":false,"viewerCanUnresolve":false,
              "comments":{"nodes":[comment(70, "other", 7, "SUBMITTED", A_HUNK), comment(71, "e2e", 7, "SUBMITTED", A_HUNK)]}},
-            {"id":fga_core::ids::node_id("PullRequestReviewThread", "e2e/oracle", 80),"path":"b.rs",
+            {"id":fga_core::ids::thread_id("e2e/oracle", 1, 80),"path":"b.rs",
              "diffSide":"LEFT","line":null,"originalLine":5,"startLine":null,
              "isResolved":true,"viewerCanResolve":false,"viewerCanUnresolve":false,
              "comments":{"nodes":[comment(80, "e2e", 8, "PENDING", &hunk(0, 5))]}}

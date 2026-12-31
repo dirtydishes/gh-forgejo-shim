@@ -176,7 +176,7 @@ const T2: &str = "2026-11-04T00:00:00Z";
 /// change request (8) whose two code comments share a line, the second edited since, and a comment
 /// (9) made on an older commit whose code comment Forgejo has touched since. PR 4's timeline
 /// dismisses review 7, then, without a message, a review Forgejo no longer lists; PR 5's needs a
-/// scope the token lacks, and PR 6's fails.
+/// scope the token lacks, and PR 6's fails. PR 8's change request holds 12 comments on one line.
 fn conversations() -> Router {
     let repo = || json!({"name":"oracle","full_name":"e2e/oracle","owner":user("e2e"),"id":1});
     let review = |id: i64, state: &str, body: &str, commit: &str, count: i64, dismissed: bool| {
@@ -208,14 +208,18 @@ fn conversations() -> Router {
         event(103, "dismiss_review", 77, ""),
     ]);
     let mut router = Router::new();
-    for number in [4, 5, 6] {
+    for number in [4, 5, 6, 8] {
         let path = |rest: &str| format!("/api/v1/repos/e2e/oracle/{rest}");
-        let (reviews, edited, outdated, events) = (
+        let (mut reviews, mut edited, outdated, events) = (
             reviews.clone(),
             edited.clone(),
             outdated.clone(),
             events.clone(),
         );
+        if number == 8 {
+            edited = (80..92).map(|id| code(id, 8, T1)).collect();
+            reviews[1]["comments_count"] = json!(12);
+        }
         router = router
             .route(
                 &path(&format!("pulls/{number}")),
@@ -251,7 +255,7 @@ fn conversations() -> Router {
                 &path(&format!("issues/{number}/timeline")),
                 get(move || async move {
                     match number {
-                        4 => Json(events).into_response(),
+                        4 | 8 => Json(events).into_response(),
                         5 => (
                             StatusCode::FORBIDDEN,
                             Json(json!({"message":"token does not have at least one of required scope(s): [read:issue]"})),
@@ -796,6 +800,60 @@ async fn the_conversation_read_answers_every_section() {
         threads[1]["comments"]["nodes"][0]["lastEditedAt"],
         Value::Null
     );
+}
+
+/// T3 Code reads the rest of a thread past its first 10 comments by the thread's ID. Its pull
+/// request watch drops every remark, a separate comment too, when that page fails or the comments
+/// don't add up to the thread's count.
+#[tokio::test]
+async fn a_long_review_thread_is_read_to_its_end() {
+    let document = |name: &str| {
+        let dir = "/../../fixtures/clients/t3code-0.1.19-documents/query-";
+        let path = format!("{}{dir}{name}.graphql", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(path).expect("fixture")
+    };
+    let conversation = document("PullRequestConversation");
+    let data = execute("first", &conversation, "success", conversation_variables(8)).await;
+    let pr = &data["repository"]["pullRequest"];
+    assert_eq!(pr["comments"]["nodes"][0]["body"], "first");
+    let thread = &pr["reviewThreads"]["nodes"][0];
+    let bodies = |comments: &Value| -> Vec<String> {
+        let nodes = comments["nodes"].as_array().unwrap();
+        let body = |c: &Value| c["body"].as_str().unwrap().to_owned();
+        nodes.iter().map(body).collect()
+    };
+    let mut read = bodies(&thread["comments"]);
+    assert_eq!(read.len(), 10);
+    assert_eq!(thread["comments"]["totalCount"], 12);
+    assert_eq!(thread["comments"]["pageInfo"]["hasNextPage"], true);
+
+    let rest = document("ConversationThreadComments");
+    let variables = |number: i32, thread: &Value, after: &Value| json!({"owner":"e2e","name":"oracle","number":number,"threadId":thread,"after":after});
+    let after = &thread["comments"]["pageInfo"]["endCursor"];
+    let data = execute("rest", &rest, "success", variables(8, &thread["id"], after)).await;
+    let node = &data["node"];
+    assert_eq!(node["__typename"], "PullRequestReviewThread");
+    // T3 Code refuses a thread whose pull request isn't the one it asked about.
+    assert!(node["pullRequest"]["id"].is_string());
+    assert_eq!(
+        node["pullRequest"]["id"],
+        data["repository"]["pullRequest"]["id"]
+    );
+    assert_eq!(node["comments"]["pageInfo"]["hasNextPage"], false);
+    read.extend(bodies(&node["comments"]));
+    let every: Vec<String> = (80..92).map(|id| format!("c{id}")).collect();
+    assert_eq!(read, every);
+
+    // A thread the pull request doesn't have, or no longer has, reads as null.
+    for id in ["8/81", "4/90000", "404/80"] {
+        let id = json!(fga_core::ids::node_id(
+            "PullRequestReviewThread",
+            "e2e/oracle",
+            id
+        ));
+        let data = execute("none", &rest, "success", variables(8, &id, &Value::Null)).await;
+        assert_eq!(data["node"], Value::Null);
+    }
 }
 
 /// Without `withDismissals`, the conversation reads no timeline.
