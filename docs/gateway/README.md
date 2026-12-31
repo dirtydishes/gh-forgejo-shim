@@ -97,7 +97,9 @@ example](../../crates/fga-core/examples/schema.rs) emits the implemented SDL, an
 [pin-schema.py](../../scripts/oracle/pin-schema.py) trims the independent GitHub reference to it.
 The full schema download remains ignored under `.local/`. It also writes
 [github-required.txt](../../crates/fga-core/src/graphql/github-required.txt), the fields GitHub never
-answers with null that the gateway doesn't serve, and
+answers with null that the gateway doesn't serve;
+[github-nullable.txt](../../crates/fga-core/src/graphql/github-nullable.txt), the ones it may, with
+their arguments; and
 [github-abstract.txt](../../crates/fga-core/src/graphql/github-abstract.txt), the interfaces and
 unions that a served type belongs to and the gateway doesn't serve.
 
@@ -111,8 +113,9 @@ null, or doesn't have it yet, with an entry in the response's `extensions.warnin
 
 It ships several builds a day and shows no pull request at all when one field is refused. The gateway
 still refuses a field GitHub always answers, an unknown argument or enum value, a fragment on an
-unserved interface or union that a served type belongs to, and any unserved field in a mutation. It
-doesn't check the arguments or selection of a field that reads as null, as it doesn't know them. `gh`
+unserved interface or union that a served type belongs to, and any unserved field in a mutation. A
+field with an argument GitHub's doesn't take is refused as unserved. The gateway doesn't check what is
+selected under a field that reads as null, or the arguments of one newer than its schema. `gh`
 gets the refusal every time, so an agent that asks for a field by name hears that the gateway lacks
 it. A daily workflow, [t3code.yml](../../.github/workflows/t3code.yml), holds the gateway to every
 document the newest T3 Code build defines, and names each that is newly refused and each field that

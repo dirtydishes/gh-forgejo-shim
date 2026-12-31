@@ -6,7 +6,8 @@
 # out as text, running none of it, and holds them to `the_newest_t3_code_is_answered`. The failure
 # names each document and field: serve the field, or, if null is right for it or T3 Code doesn't send
 # the document to a Forgejo host, add it to the lists beside `T3_FORGEJO_READS` in
-# crates/fga-core/src/graphql/tests.rs.
+# crates/fga-core/src/graphql/tests.rs. A field refused as unknown though null is right for it has a
+# new argument: pin a newer schema with scripts/oracle/pin-schema.py.
 #
 # Usage: scripts/upstream/t3code.sh [t3 executable]
 #   With an executable, checks that one and downloads nothing. Needs gh, curl, node and cargo.

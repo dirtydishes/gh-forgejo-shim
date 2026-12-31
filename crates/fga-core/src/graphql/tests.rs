@@ -1010,6 +1010,15 @@ async fn opting_in_to_nulls_still_refuses_what_null_cannot_answer() {
             pull("timelineItems(first:1 itemTypes:[NEWER_EVENT]){totalCount}"),
             "NEWER_EVENT",
         ),
+        // GitHub's own arguments are known for a field the pinned schema has.
+        (
+            "{viewer{login} license(typo:true){name}}".into(),
+            "Unknown field \"license\"",
+        ),
+        (
+            pull("newer projectV2(typo:1){title}"),
+            "Unknown field \"projectV2\"",
+        ),
         // Objects the gateway returns are of these types.
         (
             pull("title ...on Comment{body}"),
@@ -1042,6 +1051,22 @@ async fn opting_in_to_nulls_still_refuses_what_null_cannot_answer() {
         assert!(
             errors.iter().any(|error| error.contains(refusal)),
             "{query}: {errors:?}"
+        );
+    }
+}
+
+/// A field the pinned schema has takes GitHub's own arguments, and a newer field any.
+#[tokio::test]
+async fn a_null_takes_the_arguments_github_defines() {
+    for (query, field) in [
+        ("{license(key:\"mit\"){name}}", "license"),
+        ("{newer(anything:1){name}}", "newer"),
+    ] {
+        assert_eq!(
+            tolerated(query).await.expect(query),
+            [format!(
+                "Unknown field \"{field}\" on type \"Query\"; it reads as null."
+            )]
         );
     }
 }
@@ -1103,10 +1128,10 @@ fn the_abstract_types_match_the_schema() {
     }
 }
 
-/// `github-required.txt` names only fields the gateway lacks on types it serves, so it was written
-/// for this schema.
+/// `github-required.txt` and `github-nullable.txt` name only fields the gateway lacks on types it
+/// serves, so they were written for this schema.
 #[test]
-fn the_required_fields_match_the_schema() {
+fn the_unserved_fields_match_the_schema() {
     let schema = schema().sdl();
     let document = async_graphql::parser::parse_schema(&schema).expect("SDL");
     let mut served: std::collections::HashMap<String, Vec<String>> = Default::default();
@@ -1127,7 +1152,9 @@ fn the_required_fields_match_the_schema() {
             );
         }
     }
-    let lines = include_str!("github-required.txt").lines();
+    let required = include_str!("github-required.txt").lines();
+    let nullable = include_str!("github-nullable.txt").lines();
+    let lines = required.chain(nullable.map(|line| line.split(' ').next().expect(line)));
     let mut count = 0;
     for line in lines.filter(|line| !line.starts_with('#')) {
         let (ty, field) = line.split_once('.').expect(line);
@@ -1140,5 +1167,5 @@ fn the_required_fields_match_the_schema() {
         );
         count += 1;
     }
-    assert!(count > 500, "{count}");
+    assert!(count > 1000, "{count}");
 }

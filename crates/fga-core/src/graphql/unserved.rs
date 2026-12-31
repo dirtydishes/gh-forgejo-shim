@@ -12,8 +12,9 @@
 //! dropped, as no object it returns is of that type. One on an unserved interface or union that a
 //! served type belongs to (`github-abstract.txt`), such as `Comment`, is refused: it matches objects
 //! the gateway returns. A field or type GitHub added after those lists were written reads as null or
-//! is dropped too, since nothing says it can't be. The arguments and selection of what reads as null
-//! or is dropped aren't checked, as the gateway doesn't know them. A document with a mutation is
+//! is dropped too, since nothing says it can't be. An argument GitHub's field doesn't take
+//! (`github-nullable.txt`) is refused with its field; those of a newer field, and what is selected
+//! under a field that reads as null, aren't checked, as the gateway doesn't know them. A document with a mutation is
 //! left as it is: the gateway writes nothing for a document it only partly understands.
 //!
 //! async-graphql has no field that resolves to null on every type, so an unserved field `x` is
@@ -48,6 +49,18 @@ const MARK: &str = "__unserved_";
 /// less the ones it serves. `scripts/oracle/pin-schema.py` writes it.
 static REQUIRED: LazyLock<HashSet<&str>> =
     LazyLock::new(|| names(include_str!("github-required.txt")));
+
+/// The arguments of each field GitHub may answer with null, on the types the gateway serves, less
+/// the ones it serves. `scripts/oracle/pin-schema.py` writes it.
+static ARGUMENTS: LazyLock<HashMap<&str, Vec<&str>>> = LazyLock::new(|| {
+    names(include_str!("github-nullable.txt"))
+        .into_iter()
+        .map(|line| {
+            let mut words = line.split(' ');
+            (words.next().unwrap_or_default(), words.collect())
+        })
+        .collect()
+});
 
 /// GitHub's interfaces and unions that a served type belongs to, less the ones the gateway serves.
 /// `scripts/oracle/pin-schema.py` writes it.
@@ -300,7 +313,12 @@ impl Rewriter<'_> {
             self.set(&mut field.selection_set.node, returns);
             return false;
         }
-        if REQUIRED.contains(format!("{type_name}.{name}").as_str()) {
+        let key = format!("{type_name}.{name}");
+        let known = ARGUMENTS.get(key.as_str());
+        let takes = |name: &str| known.is_none_or(|known| known.contains(&name));
+        if REQUIRED.contains(key.as_str())
+            || !field.arguments.iter().all(|(name, _)| takes(&name.node))
+        {
             return false;
         }
         self.unserved.insert(format!(
