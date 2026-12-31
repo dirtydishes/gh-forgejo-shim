@@ -8,10 +8,13 @@
 //!
 //! It never makes up a value. A field GitHub always answers (`github-required.txt`) is still
 //! refused, and so are an unknown argument and an unknown enum value: dropping either would answer
-//! a question the client didn't ask. A selection on a type the gateway doesn't serve is dropped,
-//! as no object it returns is of that type. A field GitHub added after `github-required.txt` was
-//! written reads as null too, since nothing says it can't be. A document with a mutation is left
-//! as it is: the gateway writes nothing for a document it only partly understands.
+//! a question the client didn't ask. A fragment on an object type the gateway doesn't serve is
+//! dropped, as no object it returns is of that type. One on an unserved interface or union that a
+//! served type belongs to (`github-abstract.txt`), such as `Comment`, is refused: it matches objects
+//! the gateway returns. A field or type GitHub added after those lists were written reads as null or
+//! is dropped too, since nothing says it can't be. The arguments and selection of what reads as null
+//! or is dropped aren't checked, as the gateway doesn't know them. A document with a mutation is
+//! left as it is: the gateway writes nothing for a document it only partly understands.
 //!
 //! async-graphql has no field that resolves to null on every type, so an unserved field `x` is
 //! rewritten to `__unserved_x: __typename`, which every type answers without a hook or a read, and
@@ -43,12 +46,17 @@ const MARK: &str = "__unserved_";
 
 /// `Type.field` for each field GitHub never answers with null, on the types the gateway serves,
 /// less the ones it serves. `scripts/oracle/pin-schema.py` writes it.
-static REQUIRED: LazyLock<HashSet<&str>> = LazyLock::new(|| {
-    include_str!("github-required.txt")
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .collect()
-});
+static REQUIRED: LazyLock<HashSet<&str>> =
+    LazyLock::new(|| names(include_str!("github-required.txt")));
+
+/// GitHub's interfaces and unions that a served type belongs to, less the ones the gateway serves.
+/// `scripts/oracle/pin-schema.py` writes it.
+static ABSTRACT: LazyLock<HashSet<&str>> =
+    LazyLock::new(|| names(include_str!("github-abstract.txt")));
+
+fn names(list: &str) -> HashSet<&str> {
+    list.lines().filter(|line| !line.starts_with('#')).collect()
+}
 
 pub(super) struct UnservedFields;
 
@@ -154,7 +162,7 @@ fn rewrite(document: &mut ExecutableDocument, registry: &Registry) -> Vec<String
         registry,
         dropped: fragments
             .iter()
-            .filter(|(_, f)| !registry.types.contains_key(on_type(f)))
+            .filter(|(_, f)| droppable(registry, on_type(f)))
             .map(|(name, _)| name.clone())
             .collect(),
         spread: Vec::new(),
@@ -197,9 +205,14 @@ fn on_type(fragment: &Positioned<FragmentDefinition>) -> &str {
     &fragment.node.type_condition.node.on.node
 }
 
+/// Whether a fragment on type `name` can match nothing the gateway returns.
+fn droppable(registry: &Registry, name: &str) -> bool {
+    !registry.types.contains_key(name) && !ABSTRACT.contains(name)
+}
+
 struct Rewriter<'a> {
     registry: &'a Registry,
-    /// The fragments on a type the gateway doesn't serve.
+    /// The fragments on a type nothing the gateway returns is of.
     dropped: HashSet<Name>,
     /// Fragments the selections kept so far spread.
     spread: Vec<Name>,
@@ -242,7 +255,7 @@ impl Rewriter<'_> {
                     Some(condition) => condition.node.on.node.to_string(),
                     None => type_name.to_owned(),
                 };
-                if !self.registry.types.contains_key(&on) {
+                if droppable(self.registry, &on) {
                     self.unserved_type(&on);
                     return false;
                 }
@@ -253,7 +266,7 @@ impl Rewriter<'_> {
                 let name = &spread.node.fragment_name.node;
                 if self.dropped.contains(name) {
                     self.unserved.insert(format!(
-                        "Fragment \"{name}\" is on a type that isn't served; it matches nothing."
+                        "Fragment \"{name}\" is on a type that isn't served; it is left out."
                     ));
                     return false;
                 }
@@ -264,8 +277,9 @@ impl Rewriter<'_> {
     }
 
     fn unserved_type(&mut self, name: &str) {
-        self.unserved
-            .insert(format!("Unknown type \"{name}\"; it matches nothing."));
+        self.unserved.insert(format!(
+            "Unknown type \"{name}\"; its fragment is left out."
+        ));
     }
 
     /// Rewrites `field` or the selection below it, and returns whether it marked `field` itself.

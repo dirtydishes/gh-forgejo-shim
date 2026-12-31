@@ -887,14 +887,14 @@ const T3_FORGEJO_READS: [&str; 13] = [
     "query-ViewerPermissions.graphql",
 ];
 
-/// What those documents name that reads as null or matches nothing, each checked to be right for
+/// What those documents name that reads as null or is left out, each checked to be right for
 /// Forgejo or harmless in T3 Code. A new name fails the test until someone checks it too.
 const T3_NULLS: [&str; 3] = [
     // T3 Code asks for it only on github.com (`workflowRuns: false`).
     "Unknown field \"checkSuites\" on type \"Commit\"; it reads as null.",
     // Forgejo has no deployment reviews, so no job waits for one.
     "Unknown field \"pendingDeploymentRequest\" on type \"CheckRun\"; it reads as null.",
-    "Unknown type \"DeploymentRequest\"; it matches nothing.",
+    "Unknown type \"DeploymentRequest\"; its fragment is left out.",
 ];
 
 /// What a client that opts in to nulls gets for `query`: the warnings, or the errors that refuse
@@ -972,7 +972,20 @@ async fn opting_in_to_nulls_still_refuses_what_null_cannot_answer() {
             pull("timelineItems(first:1 itemTypes:[NEWER_EVENT]){totalCount}"),
             "NEWER_EVENT",
         ),
-        // The document's own mistakes stay its own.
+        // Objects the gateway returns are of these types.
+        (
+            pull("title ...on Comment{body}"),
+            "Unknown type \"Comment\"",
+        ),
+        (
+            format!("{} fragment C on Closable{{closed}}", pull("newer ...C")),
+            "Unknown type \"Closable\"",
+        ),
+        (
+            pull("newer{...on ProjectV2ItemContent{id}} ...on ProjectV2ItemContent{id}"),
+            "Unknown type \"ProjectV2ItemContent\"",
+        ),
+        // A variable or fragment nothing used before is still a mistake.
         (
             format!("query($unused:Int){}", pull("newer")),
             "Variable \"$unused\" is not used",
@@ -1009,6 +1022,22 @@ async fn nulls_are_only_for_clients_that_ask() {
         errors[0].message.contains("DeploymentRequest"),
         "{errors:?}"
     );
+}
+
+/// `github-abstract.txt` names only types the gateway lacks, so it was written for this schema.
+#[test]
+fn the_abstract_types_match_the_schema() {
+    let sdl = schema().sdl();
+    let document = async_graphql::parser::parse_schema(&sdl).expect("SDL");
+    let lines = include_str!("github-abstract.txt").lines();
+    let listed: Vec<&str> = lines.filter(|line| !line.starts_with('#')).collect();
+    assert!(listed.contains(&"Comment") && listed.contains(&"ProjectV2ItemContent"));
+    for definition in document.definitions {
+        if let async_graphql::parser::types::TypeSystemDefinition::Type(ty) = definition {
+            let name = ty.node.name.node.as_str();
+            assert!(!listed.contains(&name), "{name} is served");
+        }
+    }
 }
 
 /// `github-required.txt` names only fields the gateway lacks on types it serves, so it was written
