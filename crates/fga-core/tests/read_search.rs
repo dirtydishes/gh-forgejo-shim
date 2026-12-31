@@ -127,7 +127,7 @@ async fn search_filters_merged_prs_by_merge_time() {
         .route(
             "/api/v1/repos/o/r/pulls",
             get(move |Query(q): Query<HashMap<String, String>>| async move {
-                assert_eq!(q["state"], "closed");
+                assert_eq!(q["state"], "all");
                 Json(json!([
                     merged_at(6, Some("2026-11-20T08:00:00+01:00")),
                     merged_at(5, Some("2026-11-01T00:30:00+01:00")),
@@ -601,8 +601,9 @@ async fn a_pr_only_search_needs_no_issue_scope() {
 struct Moving {
     /// Each pull request's number, and whether it is open.
     pulls: Mutex<Vec<(i32, bool)>>,
-    /// The pull requests to open and close, once `after` is read; page 2 then waits for that.
-    change: Mutex<Option<Change>>,
+    /// The pull requests to open and close, one change for each `after` read; page 2 waits for one
+    /// after a later page.
+    changes: Mutex<std::collections::VecDeque<Change>>,
     changed: tokio::sync::Notify,
     /// Each page's `state` and number, in the order asked for.
     asked: Mutex<Vec<(String, usize)>>,
@@ -611,17 +612,21 @@ struct Moving {
     most: AtomicUsize,
 }
 
+#[derive(Clone, Copy, Default)]
 struct Change {
     after: usize,
+    /// It comes between Forgejo's count for page `after` and its read of the rows, which are two
+    /// queries, and once the later pages are read.
+    between: bool,
     open: Option<i32>,
     close: Option<i32>,
 }
 
 impl Moving {
-    fn new(pulls: impl Iterator<Item = (i32, bool)>, change: Option<Change>) -> Arc<Self> {
+    fn new(pulls: impl Iterator<Item = (i32, bool)>, changes: &[Change]) -> Arc<Self> {
         Arc::new(Self {
             pulls: Mutex::new(pulls.collect()),
-            change: Mutex::new(change),
+            changes: Mutex::new(changes.iter().copied().collect()),
             ..Self::default()
         })
     }
@@ -631,36 +636,35 @@ impl Moving {
         self.most
             .fetch_max(self.reading.fetch_add(1, SeqCst) + 1, SeqCst);
         let pause = std::time::Duration::from_millis(30);
-        let later = matches!(&*self.change.lock().unwrap(), Some(c) if c.after > page && page > 1);
+        let change = self.changes.lock().unwrap().front().copied();
+        let later = change.is_some_and(|change| change.after > page && page > 1);
+        let between = change.is_some_and(|change| change.between && change.after == page);
         if later {
             // Forgejo may answer a later page first. One read at a time never does.
             let _ = tokio::time::timeout(pause * 5, self.changed.notified()).await;
         } else {
-            tokio::time::sleep(pause).await;
+            tokio::time::sleep(if between { pause * 3 } else { pause }).await;
+        }
+        let matches = |open: bool| state == "all" || (state == "open") == open;
+        let size = |pulls: &[(i32, bool)]| pulls.iter().filter(|pull| matches(pull.1)).count();
+        let counted = size(&self.pulls.lock().unwrap());
+        if between {
+            self.change(page);
         }
         let listed: Vec<Value> = self
             .pulls
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, open)| state == "all" || (state == "open") == *open)
+            .filter(|(_, open)| matches(*open))
             .map(|(number, open)| {
                 let mut pr = pull(*number, false);
                 pr["state"] = json!(if *open { "open" } else { "closed" });
                 pr
             })
             .collect();
-        let change = &mut *self.change.lock().unwrap();
-        if change.as_ref().is_some_and(|change| change.after == page) {
-            let change = change.take().unwrap();
-            let mut pulls = self.pulls.lock().unwrap();
-            for pull in pulls.iter_mut() {
-                pull.1 &= Some(pull.0) != change.close;
-            }
-            if let Some(number) = change.open {
-                pulls.insert(0, (number, true));
-            }
-            self.changed.notify_waiters();
+        if !between {
+            self.change(page);
         }
         self.reading.fetch_sub(1, SeqCst);
         let rel = if listed.len() > page * 50 {
@@ -670,16 +674,33 @@ impl Moving {
         };
         let headers = [
             ("link", format!("<http://forge.test>; rel=\"{rel}\"")),
-            ("x-total-count", listed.len().to_string()),
+            ("x-total-count", counted.to_string()),
         ];
         let body: Vec<Value> = listed.into_iter().skip((page - 1) * 50).take(50).collect();
         (headers, Json(json!(body)))
     }
 
-    /// The numbers `pullRequests(arguments)` lists, and its `totalCount`.
-    async fn list(self: &Arc<Self>, arguments: &str) -> (Vec<i64>, i64) {
+    /// Makes the next change, if it comes after `page`.
+    fn change(&self, page: usize) {
+        let mut changes = self.changes.lock().unwrap();
+        let Some(change) = changes.pop_front_if(|change| change.after == page) else {
+            return;
+        };
+        let mut pulls = self.pulls.lock().unwrap();
+        for pull in pulls.iter_mut() {
+            pull.1 &= Some(pull.0) != change.close;
+        }
+        if let Some(number) = change.open {
+            pulls.insert(0, (number, true));
+        }
+        self.changed.notify_waiters();
+    }
+
+    async fn session(
+        self: &Arc<Self>,
+    ) -> (fga_core::forgejo::Session, tokio::task::JoinHandle<()>) {
         let forge = Arc::clone(self);
-        let upstream = Router::new()
+        session(Router::new()
             .route("/api/v1/user", get(|| async { Json(user()) }))
             .route(
                 "/api/v1/repos/viewer/r",
@@ -694,8 +715,12 @@ impl Moving {
                 get(move |Query(q): Query<HashMap<String, String>>| async move {
                     forge.page(&q["state"], q["page"].parse().unwrap()).await
                 }),
-            );
-        let (session, task) = session(upstream).await;
+            )).await
+    }
+
+    /// The numbers `pullRequests(arguments)` lists, and its `totalCount`.
+    async fn list(self: &Arc<Self>, arguments: &str) -> (Vec<i64>, i64) {
+        let (session, task) = self.session().await;
         let query = format!(
             "{{repository(owner:\"viewer\",name:\"r\"){{pullRequests({arguments}){{totalCount nodes{{number}}}}}}}}"
         );
@@ -729,11 +754,11 @@ fn pages(state: &str, pages: std::ops::RangeInclusive<usize>) -> Vec<(String, us
 /// `gh pr list` asks for open pull requests, which Forgejo can list alone.
 #[tokio::test]
 async fn a_list_of_open_pull_requests_reads_only_those() {
-    let forge = Moving::new((1..=230).rev().map(|n| (n, n == 230)), None);
+    let forge = Moving::new((1..=230).rev().map(|n| (n, n == 230)), &[]);
     assert_eq!(forge.list("first:30 states:[OPEN]").await, (vec![230], 1));
     assert_eq!(forge.asked(), pages("open", 1..=1));
 
-    let forge = Moving::new((1..=60).rev().map(|n| (n, n == 60)), None);
+    let forge = Moving::new((1..=60).rev().map(|n| (n, n == 60)), &[]);
     assert_eq!(forge.list("first:1 states:[OPEN,CLOSED]").await.1, 60);
     assert_eq!(forge.asked(), pages("all", 1..=2));
 }
@@ -742,7 +767,7 @@ async fn a_list_of_open_pull_requests_reads_only_those() {
 /// `gh pr view` needs to find a branch's, reads a few pages at once, and none past the last.
 #[tokio::test]
 async fn a_long_list_reads_a_few_pages_at_once() {
-    let forge = Moving::new((1..=430).rev().map(|n| (n, true)), None);
+    let forge = Moving::new((1..=430).rev().map(|n| (n, true)), &[]);
     let (numbers, total) = forge.list("first:100").await;
     assert_eq!(numbers, (331..=430).rev().collect::<Vec<i64>>());
     assert_eq!(total, 430);
@@ -751,35 +776,81 @@ async fn a_long_list_reads_a_few_pages_at_once() {
 }
 
 /// A pull request opened or closed between two pages' reads moves the others, so one that was open
-/// all along could be on neither page. Then the list is read again, a page at a time.
+/// all along could be on neither page. Then the list is read again.
 #[tokio::test]
 async fn a_list_that_changes_while_it_is_read_misses_none() {
-    let open = |without: i64, newest: i64| -> Vec<i64> {
-        (1..=newest).rev().filter(|n| *n != without).collect()
+    let change = |after, open, close| Change {
+        after,
+        open,
+        close,
+        between: false,
     };
-    for (states, change, expected) in [
-        // Page 3 is read, #151 opens, and page 2 is read.
-        ("", (3, Some(151), None), (open(0, 151), 151)),
-        ("states:[OPEN]", (3, Some(151), None), (open(0, 151), 151)),
-        // Page 1 is read, and #140 closes: every later one moves up a place.
-        ("states:[OPEN]", (1, None, Some(140)), (open(140, 150), 149)),
-        // One opens and one closes, so Forgejo's count stays the same.
-        (
-            "states:[OPEN]",
-            (3, Some(151), Some(80)),
-            (open(80, 151), 150),
-        ),
+    // Page 3 is read, #151 opens, and page 2 is read.
+    let opened = change(3, Some(151), None);
+    // Page 1 is read, and #140 closes: every later one moves up a place.
+    let closed = change(1, None, Some(140));
+    // One opens and one closes, so Forgejo's count stays the same.
+    let both = change(3, Some(151), Some(80));
+    let again = change(1, Some(152), None);
+    let open = "states:[OPEN]";
+    for (states, changes, without, newest, read) in [
+        ("", vec![opened], 0, 151, "all"),
+        (open, vec![opened], 0, 151, "open"),
+        (open, vec![closed], 140, 150, "open"),
+        (open, vec![both], 80, 151, "open"),
+        // It changes on the second try too, and is read in order.
+        (open, vec![closed, again], 140, 152, "all"),
     ] {
-        let (after, opened, close) = change;
-        let change = Change {
-            after,
-            open: opened,
-            close,
-        };
-        let forge = Moving::new((1..=150).rev().map(|n| (n, true)), Some(change));
-        let (first, total) = forge.list(&format!("first:100 {states}")).await;
-        let (expected, count) = expected;
-        assert_eq!(total, count, "{states} {after} {opened:?} {close:?}");
-        assert_eq!(first, expected[..100], "{states}");
+        let forge = Moving::new((1..=150).rev().map(|n| (n, true)), &changes);
+        let (numbers, total) = forge.list(&format!("first:100 {states}")).await;
+        let mut expected: Vec<i64> = (1..=newest)
+            .rev()
+            .filter(|n| *n != without && *n != 151)
+            .collect();
+        if newest == 151 {
+            expected.insert(0, 151);
+        }
+        assert_eq!(numbers, expected[..100], "{states} {without} {newest}");
+        assert_eq!(total, expected.len() as i64);
+        assert_eq!(forge.asked.lock().unwrap().last().unwrap().0, read);
     }
+}
+
+/// A pull request that closes joins the closed ones among older ones, and Forgejo may have counted
+/// the page before. A list of every state doesn't move.
+#[tokio::test]
+async fn closing_a_pull_request_hides_no_closed_one() {
+    let change = Change {
+        after: 2,
+        close: Some(80),
+        between: true,
+        open: None,
+    };
+    let forge = Moving::new((1..=170).rev().map(|n| (n, n == 80)), &[change]);
+    let (session, task) = forge.session().await;
+    let pulls = session
+        .pull_requests("viewer", "r", "closed", None, None)
+        .await;
+    task.abort();
+    let numbers: Vec<i32> = pulls.unwrap().iter().map(|pull| pull.number).collect();
+    assert_eq!(numbers, (1..=170).rev().collect::<Vec<i32>>());
+}
+
+/// A document can list several repositories, or one several ways. Together they read few pages at once.
+#[tokio::test]
+async fn lists_in_one_request_share_a_limit() {
+    let forge = Moving::new((1..=430).rev().map(|n| (n, true)), &[]);
+    let (session, task) = forge.session().await;
+    let list = |poster| session.pull_requests("viewer", "r", "all", None, poster);
+    let (a, b, c, d) = tokio::join!(
+        list(None),
+        list(Some("a")),
+        list(Some("b")),
+        list(Some("c"))
+    );
+    task.abort();
+    for pulls in [a, b, c, d] {
+        assert_eq!(pulls.unwrap().len(), 430);
+    }
+    assert_eq!(forge.most.load(SeqCst), 8);
 }

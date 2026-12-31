@@ -146,12 +146,15 @@ const ITEM_READ_SLOTS: usize = 8;
 struct ItemReads {
     left: AtomicUsize,
     slots: tokio::sync::Semaphore,
+    /// For the pages of its pull request lists that a request reads at once.
+    pull_pages: tokio::sync::Semaphore,
 }
 impl Default for ItemReads {
     fn default() -> Self {
         Self {
             left: AtomicUsize::new(MAX_REQUEST_ITEM_READS),
             slots: tokio::sync::Semaphore::new(ITEM_READ_SLOTS),
+            pull_pages: tokio::sync::Semaphore::new(MAX_REQUEST_PULL_PAGES),
         }
     }
 }
@@ -164,6 +167,9 @@ pub(crate) const MAX_PAGES: usize = 200;
 /// labels and the reviewers of each pull request, so a page of 50 can take over a second, and a
 /// long list read page by page outlasts the request's deadline.
 const PULL_PAGES_AT_ONCE: usize = 4;
+/// How many of those pages one request reads at once, for all its lists together. Each list's first
+/// page is outside this.
+const MAX_REQUEST_PULL_PAGES: usize = 8;
 /// Diffs, comments and timelines are read unpaged, so every body is capped, and so is the total one
 /// incoming request reads; the messages in [`Error::TooLarge`] name both.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -1049,22 +1055,29 @@ impl Session {
         head: Option<&str>,
         poster: Option<&str>,
     ) -> Result<Vec<PullRequest>, Error> {
-        let mut query = vec![("state", state.to_owned())];
-        if let Some(poster) = poster {
-            query.push(("poster", poster.into()));
-        }
+        // Nearly every pull request is closed, so only the open ones are worth a list of their own.
+        // Closing one also moves others in a list of closed ones, and none in a list of all.
+        let listed = if state == "open" { "open" } else { "all" };
+        let query = |state: &str| {
+            let mut query = vec![("state", state.to_owned())];
+            query.extend(poster.map(|poster| ("poster", poster.to_owned())));
+            query
+        };
         let segments = ["repos", owner, name, "pulls"];
-        let key = serde_json::to_string(&("pulls", segments, &query)).expect("key serializes");
+        let key = |kind: &str, query: &[(&str, String)]| {
+            serde_json::to_string(&(kind, segments, query)).expect("request key serializes")
+        };
         let (listed, _) = self
-            .memoize(key, || async {
-                if let Some(pulls) = self.pulls_at_once(&segments, &query).await? {
-                    return Ok((pulls.into(), None));
+            .memoize(key("pulls", &query(listed)), || async {
+                // A change while it reads is rare, and a second try costs less than reading in order.
+                for _ in 0..2 {
+                    if let Some(pulls) = self.pulls_at_once(&segments, &query(listed)).await? {
+                        return Ok((pulls.into(), None));
+                    }
                 }
-                query[0].1 = "all".to_owned();
-                let key = serde_json::to_string(&("pulls in order", segments, &query));
-                self.memoize(key.expect("key serializes"), || async {
-                    let pulls = self.pulls_in_order(&segments, &query).await?;
-                    Ok((pulls.into(), None))
+                let all = query("all");
+                self.memoize(key("pulls in order", &all), || async {
+                    Ok((self.pulls_in_order(&segments, &all).await?.into(), None))
                 })
                 .await
             })
@@ -1100,10 +1113,13 @@ impl Session {
     }
 
     /// A pull request list, reading the pages after the first a few at once, or `None` when it
-    /// changed meanwhile: a pull request opened, closed or reopened moves the others, and one that
-    /// was listed all along can fall between two pages. The list is whole when every page gives the
-    /// same size and the pull requests on them add up to it. That misses only a list one pull
-    /// request leaves and an older one joins, as when one closes and another is reopened.
+    /// changed meanwhile, or Forgejo gave no size: a pull request that joins or leaves the list moves
+    /// the older ones, and one that was listed all along can fall between two pages. The list is
+    /// whole when every page gives the same size and the pull requests on them add up to it.
+    ///
+    /// In a list of all, one joins only at the top, which always shows. A list of open ones has a gap:
+    /// an old one reopened while it is read can hide another, as Forgejo counts a page before it
+    /// reads the rows.
     async fn pulls_at_once(
         &self,
         segments: &[&str],
@@ -1124,7 +1140,10 @@ impl Session {
             return Err(Error::Upstream);
         }
         let rest = futures_util::stream::iter(2..=last)
-            .map(|page| self.pull_page(segments, query, page))
+            .map(|page| async move {
+                let _slot = self.items.pull_pages.acquire().await;
+                self.pull_page(segments, query, page).await
+            })
             .buffered(PULL_PAGES_AT_ONCE);
         let mut rest = std::pin::pin!(rest);
         while let Some(page) = rest.next().await {
