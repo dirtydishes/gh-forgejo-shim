@@ -231,7 +231,7 @@ async fn every_captured_document_is_within_the_limits() {
         match validate(builder(), &query).await {
             // Room to spare, so a client's next version or a new field doesn't hit the limits.
             Ok(result) => assert!(
-                result.complexity * 2 <= MAX_COMPLEXITY && result.depth + 5 <= MAX_DEPTH,
+                result.complexity + 900 <= MAX_COMPLEXITY && result.depth + 5 <= MAX_DEPTH,
                 "{source}: complexity {}, depth {}: raise the limits",
                 result.complexity,
                 result.depth
