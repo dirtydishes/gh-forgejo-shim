@@ -411,17 +411,25 @@ impl Repository {
             return Err("only CREATED_AT DESC ordering is supported".into());
         }
         let owner = &self.source.owner.login;
-        let pulls = ctx
-            .data_unchecked::<Session>()
-            .pull_requests(
-                owner,
-                &self.source.name,
-                "all",
-                head_ref_name.as_deref(),
-                None,
-            )
-            .await
-            .map_err(error)?;
+        let session = ctx.data_unchecked::<Session>();
+        let head = head_ref_name.as_deref();
+        let open = crate::map::PullRequestState::Open;
+        let only_open = states
+            .as_ref()
+            .is_some_and(|states| !states.is_empty() && states.iter().all(|state| *state == open));
+        let few = if only_open {
+            let read = session.few_open_pull_requests(owner, &self.source.name, head);
+            read.await.map_err(error)?
+        } else {
+            None
+        };
+        let pulls = match few {
+            Some(pulls) => pulls,
+            None => session
+                .pull_requests(owner, &self.source.name, "all", head, None)
+                .await
+                .map_err(error)?,
+        };
         Ok(page(
             pulls
                 .into_iter()

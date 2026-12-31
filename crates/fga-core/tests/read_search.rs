@@ -3,6 +3,7 @@ use axum::{Json, Router, extract::Query, response::IntoResponse, routing::get};
 use fga_core::{forgejo::Forgejo, graphql};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 fn user() -> Value {
     json!({"id":1,"login":"viewer","full_name":"Viewer","avatar_url":"https://forge.test/avatar"})
@@ -590,4 +591,209 @@ async fn a_pr_only_search_needs_no_issue_scope() {
             {"number":7,"url":"https://forge.test/o/r/pull/7","state":"MERGED","headRefName":"topic"}],
             "pageInfo":{"hasNextPage":false,"endCursor":"ZmdhOmN1cnNvcjox"}})
     );
+}
+
+/// Lists the pull requests in `states` of a forge that holds `pulls`, newest first, each open or
+/// not, and changes them with `change` once page 1 is read. Gives the numbers listed, and the
+/// `state` and number of each page read.
+async fn listed(
+    pulls: Vec<(i32, bool)>,
+    change: fn(&mut Vec<(i32, bool)>),
+    states: &str,
+) -> (Vec<i64>, Vec<String>) {
+    listed_from(Pages::default(), pulls, change, states).await
+}
+
+/// How a forge serves its pages.
+#[derive(Clone, Copy)]
+struct Pages {
+    /// Forgejo's `MAX_RESPONSE_ITEMS`.
+    cap: usize,
+    /// Whether the change comes between the count for page 1 and the read of its rows, which are
+    /// two queries.
+    between: bool,
+    /// Whether `/settings/api` answers.
+    settings: bool,
+}
+impl Default for Pages {
+    fn default() -> Self {
+        Self {
+            cap: 50,
+            between: false,
+            settings: true,
+        }
+    }
+}
+
+async fn listed_from(
+    forge: Pages,
+    pulls: Vec<(i32, bool)>,
+    change: fn(&mut Vec<(i32, bool)>),
+    states: &str,
+) -> (Vec<i64>, Vec<String>) {
+    let Pages {
+        cap,
+        between,
+        settings,
+    } = forge;
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let pages = Arc::clone(&asked);
+    let pulls = Arc::new(Mutex::new((pulls, Some(change))));
+    let upstream = Router::new()
+        .route("/api/v1/user", get(|| async { Json(user()) }))
+        .route(
+            "/api/v1/settings/api",
+            get(move || async move {
+                if settings {
+                    Json(json!({"max_response_items":cap})).into_response()
+                } else {
+                    axum::http::StatusCode::BAD_GATEWAY.into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/repos/viewer/r",
+            get(|| async {
+                Json(
+                    json!({"id":1,"name":"r","full_name":"viewer/r","owner":user(),"private":false,
+                    "html_url":"https://forge.test/viewer/r","default_branch":"main","fork":false,
+                    "archived":false,"permissions":{"admin":false,"push":true,"pull":true}}),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/repos/viewer/r/pulls",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                pages
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} {}", q["state"], q["page"]));
+                let page: usize = q["page"].parse().unwrap();
+                let (pulls, change) = &mut *pulls.lock().unwrap();
+                let matches = |open: bool| open || q["state"] == "all";
+                let count = pulls.iter().filter(|pull| matches(pull.1)).count();
+                if between && let Some(change) = change.take() {
+                    change(pulls);
+                }
+                let list: Vec<Value> = pulls
+                    .iter()
+                    .filter(|(_, open)| matches(*open))
+                    .skip((page - 1) * cap)
+                    .take(cap)
+                    .map(|(number, open)| {
+                        let mut pr = pull(*number, false);
+                        pr["state"] = json!(if *open { "open" } else { "closed" });
+                        pr
+                    })
+                    .collect();
+                if let Some(change) = change.take() {
+                    change(pulls);
+                }
+                // Forgejo sends no link with a list of one page.
+                let mut headers = axum::http::HeaderMap::new();
+                if count > cap {
+                    let rel = if count > page * cap { "next" } else { "prev" };
+                    let link = format!("<http://forge.test>; rel=\"{rel}\"");
+                    headers.insert("link", link.parse().unwrap());
+                }
+                (headers, Json(json!(list)))
+            }),
+        );
+    let (session, task) = session(upstream).await;
+    let query = format!(
+        "{{repository(owner:\"viewer\",name:\"r\"){{pullRequests(first:100 {states}){{totalCount nodes{{number}}}}}}}}"
+    );
+    let response = graphql::schema()
+        .execute(Request::new(query).data(session))
+        .await;
+    task.abort();
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let list = &response.data.into_json().unwrap()["repository"]["pullRequests"];
+    let nodes = list["nodes"].as_array().unwrap();
+    let numbers: Vec<i64> = nodes
+        .iter()
+        .map(|n| n["number"].as_i64().unwrap())
+        .collect();
+    assert_eq!(list["totalCount"], numbers.len());
+    let asked = asked.lock().unwrap().clone();
+    (numbers, asked)
+}
+
+/// `gh pr list` asks for open pull requests. When a page holds them all, no closed one is read.
+#[tokio::test]
+async fn a_page_of_open_pull_requests_reads_no_closed_ones() {
+    let pulls = |open: i32| (1..=230).rev().map(|n| (n, n > 230 - open)).collect();
+    let (numbers, asked) = listed(pulls(2), |_| {}, "states:[OPEN]").await;
+    assert_eq!(numbers, [230, 229]);
+    assert_eq!(asked, ["open 1"]);
+    let (numbers, asked) = listed(pulls(49), |_| {}, "states:[OPEN]").await;
+    assert_eq!(numbers.len(), 49);
+    assert_eq!(asked, ["open 1"]);
+    // A full page without a link may be whole, or have lost its last to one just opened.
+    let (numbers, asked) = listed(pulls(50), |_| {}, "states:[OPEN]").await;
+    assert_eq!(numbers.len(), 50);
+    assert_eq!(asked[..2], ["open 1", "all 1"]);
+}
+
+/// Forgejo counts, then reads the rows, so a full page that names no next one may have lost its last
+/// to one opened in between. A forge can set its pages smaller than 50.
+#[tokio::test]
+async fn a_full_page_of_open_pull_requests_is_not_trusted() {
+    // 20 open ones, newer than 200 closed.
+    let pulls = || (1..=220).rev().map(|n| (n, n > 200)).collect();
+    let open = |pulls: &mut Vec<(i32, bool)>| pulls.insert(0, (221, true));
+    let forge = Pages {
+        cap: 20,
+        between: true,
+        settings: true,
+    };
+    let (numbers, asked) = listed_from(forge, pulls(), open, "states:[OPEN]").await;
+    assert_eq!(numbers, (201..=221).rev().collect::<Vec<i64>>());
+    assert_eq!(asked[..2], ["open 1", "all 1"]);
+
+    // 20 on a page of 50 are whole, unless the forge can't say how long its pages are.
+    let (numbers, asked) = listed(pulls(), |_| {}, "states:[OPEN]").await;
+    assert_eq!((numbers.len(), asked.len()), (20, 1));
+    let forge = Pages {
+        settings: false,
+        ..Pages::default()
+    };
+    let (numbers, asked) = listed_from(forge, pulls(), |_| {}, "states:[OPEN]").await;
+    assert_eq!(numbers.len(), 20);
+    assert_eq!(asked[..2], ["open 1", "all 1"]);
+}
+
+/// Over several pages of open ones, one that closes between two reads would hide another, so
+/// they come from the list of all, as do lists that take in closed ones.
+#[tokio::test]
+async fn more_open_pull_requests_than_a_page_are_all_listed() {
+    let pulls = |total: i32| (1..=total).rev().map(|n| (n, true)).collect();
+    let (numbers, asked) = listed(pulls(90), |pulls| pulls[10].1 = false, "states:[OPEN]").await;
+    assert_eq!(
+        numbers,
+        (1..=90).rev().filter(|n| *n != 80).collect::<Vec<i64>>()
+    );
+    assert_eq!(asked, ["open 1", "all 1", "all 2"]);
+    for states in ["", "states:[OPEN,MERGED]", "states:[OPEN,CLOSED,MERGED]"] {
+        let (numbers, asked) = listed(pulls(60), |_| {}, states).await;
+        assert_eq!(numbers.len(), 60);
+        assert_eq!(asked, ["all 1", "all 2"], "{states}");
+    }
+}
+
+/// One opened between two pages' reads moves the last of a page onto the next (#229). The later
+/// read of it counts, as it may have closed meanwhile.
+#[tokio::test]
+async fn a_pull_request_on_two_pages_is_listed_once_as_last_read() {
+    let pulls = || (1..=90).rev().map(|n| (n, true)).collect();
+    let (numbers, _) = listed(pulls(), |pulls| pulls.insert(0, (91, true)), "").await;
+    assert_eq!(numbers, (1..=90).rev().collect::<Vec<i64>>());
+
+    // #41 ends page 1, closes, and starts page 2.
+    let close = |pulls: &mut Vec<(i32, bool)>| {
+        pulls[49].1 = false;
+        pulls.insert(0, (91, true));
+    };
+    let (numbers, _) = listed(pulls(), close, "states:[CLOSED]").await;
+    assert_eq!(numbers, [41]);
 }
