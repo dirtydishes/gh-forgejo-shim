@@ -4,8 +4,9 @@
 # T3 Code ships several builds a day and fails a whole pull request when the gateway refuses one of
 # its GraphQL documents. This downloads the newest build, nightlies included, reads its documents
 # out as text, running none of it, and holds them to `the_newest_t3_code_is_answered`. The failure
-# names each document and field: serve the field, or, if null is right for it, add it to `T3_NULLS`
-# in crates/fga-core/src/graphql/tests.rs.
+# names each document and field: serve the field, or, if null is right for it or T3 Code doesn't send
+# the document to a Forgejo host, add it to the lists beside `T3_FORGEJO_READS` in
+# crates/fga-core/src/graphql/tests.rs.
 #
 # Usage: scripts/upstream/t3code.sh [t3 executable]
 #   With an executable, checks that one and downloads nothing. Needs gh, curl, node and cargo.
@@ -44,7 +45,19 @@ if ! grep -aqF '"user-agent":`t3code`' "$t3"; then
   exit 1
 fi
 
-node "$root/scripts/capture/t3code-documents.mjs" "$t3" "$work/documents"
+# T3 Code reads several pull requests in one document, an alias for each, up to these counts.
+capture() { node "$root/scripts/capture/t3code-documents.mjs" "$t3" "$@"; }
+batch() {
+  local count="$1" name
+  shift
+  capture "$work/batch-$count" "$(seq -f '_%g_' -s, 0 $((count - 1)))"
+  for name in "$@"; do
+    cp "$work/batch-$count/query-$name.graphql" "$work/documents/query-$name-batch-$count.graphql"
+  done
+}
+capture "$work/documents"
+batch 25 PullRequestStats PullRequestSummary PullRequestWatchFingerprint
+batch 50 PullRequestsByHead
 cd "$root"
 T3_DOCUMENTS="$work/documents" cargo test --locked -p fga-core --lib \
   the_newest_t3_code_is_answered -- --ignored
