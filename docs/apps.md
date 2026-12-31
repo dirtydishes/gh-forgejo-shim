@@ -21,6 +21,10 @@ writing the description back restores the original links. Images attached by dra
 (`/attachments/` links) still need a Forgejo login. Forgejo has no stacked pull requests or merge
 queue, so those read as none.
 
+T3 Code's updates often ask for new GitHub fields. The gateway answers one it doesn't serve with
+null where GitHub allows that, so the rest of the pull request still loads
+([how](gateway/README.md)).
+
 Review threads, reactions, commit stats, issue detail, and updating or deleting a branch still use
 fields the gateway doesn't serve; T3 Code shows those parts empty or fails those reads.
 [#379](https://github.com/dirtydishes/gh-forgejo-shim/issues/379) tracks them. In client-only mode

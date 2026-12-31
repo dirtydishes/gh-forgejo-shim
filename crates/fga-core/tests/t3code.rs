@@ -312,6 +312,7 @@ async fn respond_with(
     let request = async_graphql::Request::new(query)
         .variables(async_graphql::Variables::from_json(variables))
         .data(session)
+        .data(fga_core::graphql::NullUnserved)
         .data("https://forge.test".parse::<url::Url>().unwrap());
     let response = fga_core::graphql::schema().execute(request).await;
     server.abort();
@@ -919,6 +920,97 @@ fn t3_0_1_19(name: &str) -> String {
         "/../../fixtures/clients/t3code-0.1.19-documents"
     );
     std::fs::read_to_string(format!("{dir}/{name}.graphql")).expect(name)
+}
+
+/// T3 Code 0.1.19's detail read asks each check for a deployment review, which the gateway
+/// doesn't serve. GitHub lets it be null, so the rest of the pull request still comes back.
+#[tokio::test]
+async fn the_detail_read_answers_an_unserved_field_with_null() {
+    let mut variables = core_variables();
+    variables["detailedChecks"] = json!(true);
+    variables["required"] = json!(true);
+    let response = respond_with(
+        &t3_0_1_19("query-PullRequestCoreEnterprise"),
+        "pending",
+        variables.clone(),
+        Default::default(),
+    )
+    .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let body = serde_json::to_value(&response).unwrap();
+    let pr = &body["data"]["repository"]["pullRequest"];
+    assert_eq!(pr["title"], "T");
+    let contexts = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"];
+    let check = contexts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|context| context["__typename"] == "CheckRun")
+        .unwrap();
+    assert_eq!(check["pendingDeploymentRequest"], Value::Null);
+    assert!(
+        check
+            .as_object()
+            .unwrap()
+            .contains_key("pendingDeploymentRequest")
+    );
+    assert_eq!(check["isRequired"], false);
+    assert!(!body.to_string().contains("__unserved_"), "{body}");
+    assert_eq!(
+        body["extensions"]["warnings"][0],
+        json!({"type":"UNSERVED","message":
+            "Unknown field \"pendingDeploymentRequest\" on type \"CheckRun\"; it reads as null."})
+    );
+
+    // Left out by the client's own `@include`, it stays out.
+    variables["required"] = json!(false);
+    let data = execute(
+        "detail",
+        &t3_0_1_19("query-PullRequestCoreEnterprise"),
+        "pending",
+        variables,
+    )
+    .await;
+    assert!(
+        !data.to_string().contains("pendingDeploymentRequest"),
+        "{data}"
+    );
+}
+
+/// The rewrite reaches aliases, fragments and lists, takes out the variables and fragments that
+/// only an unserved field used, and never hides a served answer.
+#[tokio::test]
+async fn unserved_fields_read_as_null_wherever_they_are() {
+    let query = r#"query($n:Int! $gone:Int! $yes:Boolean!){
+        repository(owner:"e2e" name:"oracle"){
+            a:newer(first:$gone){...Gone}
+            pullRequest(number:$n){
+                number
+                ...Row
+                ...on NewerType{title}
+                newer@include(if:$yes)
+                headRepository{b:newer}
+                empty:commits(last:1){...on NewerType{x}}
+                author{...on User{same:login}...on Bot{same:newer}}
+                commits(last:1){nodes{newer{x} commit{oid newer}}}
+            }
+        }
+    }
+    fragment Row on PullRequest{title newer@include(if:$yes)}
+    fragment Gone on Newer{x(first:$gone)}"#;
+    let variables = json!({"n":1,"gone":3,"yes":true});
+    let response = respond_with(query, "pending", variables, Default::default()).await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let body = serde_json::to_value(&response).unwrap();
+    assert_eq!(
+        body["data"],
+        json!({"repository":{"a":null,"pullRequest":{
+            "number":1,"title":"T","newer":null,"headRepository":{"b":null},"empty":{},
+            "author":{"same":"e2e"},
+            "commits":{"nodes":[{"newer":null,"commit":{"oid":HEAD,"newer":null}}]}}}})
+    );
+    let warnings = body["extensions"]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 6, "{warnings:?}");
 }
 
 /// T3 Code 0.1.19 marks a row "changes requested" from the opinionated reviews: a reviewer's
