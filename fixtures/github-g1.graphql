@@ -266,6 +266,7 @@ type GitActor {
   name: String
   email: String
   user: User
+  avatarUrl( size: Int ): URI!
 }
 
 type GitActorConnection {
@@ -704,9 +705,11 @@ type PullRequest implements Node & Reactable {
   reviewRequests( after: String before: String first: Int last: Int ): ReviewRequestConnection
   reviews( after: String author: String before: String first: Int last: Int states: [PullRequestReviewState!] ): PullRequestReviewConnection
   latestReviews( after: String before: String first: Int last: Int ): PullRequestReviewConnection
+  latestOpinionatedReviews( after: String before: String first: Int last: Int writersOnly: Boolean = false ): PullRequestReviewConnection
   reviewThreads( after: String before: String first: Int last: Int ): PullRequestReviewThreadConnection!
   comments( after: String before: String first: Int last: Int orderBy: IssueCommentOrder ): IssueCommentConnection!
   commits( after: String before: String first: Int last: Int ): PullRequestCommitConnection!
+  statusCheckRollup: StatusCheckRollup
   files( after: String before: String first: Int last: Int ): PullRequestChangedFileConnection
   mergeCommit: Commit
   closingIssuesReferences( after: String before: String first: Int last: Int orderBy: IssueOrder userLinkedOnly: Boolean = false ): IssueConnection

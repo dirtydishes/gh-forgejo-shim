@@ -309,14 +309,11 @@ async fn respond_with(
         .authenticate("token disposable")
         .await
         .unwrap();
-    let response = fga_core::graphql::schema()
-        .execute(
-            async_graphql::Request::new(query)
-                .variables(async_graphql::Variables::from_json(variables))
-                .data(session)
-                .data("https://forge.test".parse::<url::Url>().unwrap()),
-        )
-        .await;
+    let request = async_graphql::Request::new(query)
+        .variables(async_graphql::Variables::from_json(variables))
+        .data(session)
+        .data("https://forge.test".parse::<url::Url>().unwrap());
+    let response = fga_core::graphql::schema().execute(request).await;
     server.abort();
     response
 }
@@ -914,4 +911,64 @@ async fn dismissals_refuse_a_page_they_cant_serve() {
             response.errors[0].message
         );
     }
+}
+
+fn t3_0_1_19(name: &str) -> String {
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/clients/t3code-0.1.19-documents"
+    );
+    std::fs::read_to_string(format!("{dir}/{name}.graphql")).expect(name)
+}
+
+/// T3 Code 0.1.19 marks a row "changes requested" from the opinionated reviews: a reviewer's
+/// later comment doesn't take back the change request.
+#[tokio::test]
+async fn the_list_reads_opinionated_reviews() {
+    let data = run(
+        r#"{repository(owner:"e2e",name:"oracle"){pullRequest(number:4){
+            latestReviews(first:20){nodes{state}}
+            latestOpinionatedReviews(first:20){nodes{state isMinimized}}}}}"#,
+    )
+    .await;
+    let pr = &data["repository"]["pullRequest"];
+    assert_eq!(pr["latestReviews"]["nodes"], json!([{"state":"COMMENTED"}]));
+    assert_eq!(
+        pr["latestOpinionatedReviews"]["nodes"],
+        json!([{"state":"CHANGES_REQUESTED","isMinimized":false}])
+    );
+}
+
+/// The activity read asks for each commit author's avatar, matched to an account or not.
+#[tokio::test]
+async fn the_activity_read_has_commit_avatars() {
+    let data = execute(
+        "activity",
+        &t3_0_1_19("query-PullRequestActivity"),
+        "pending",
+        with(json!({"head":true,"withComments":true,"commentsAfter":null,"withReviews":true,"reviewsAfter":null})),
+    )
+    .await;
+    let commit = &data["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"];
+    assert_eq!(
+        commit["authors"]["nodes"][0]["avatarUrl"],
+        "https://forge.test/avatars/e2e"
+    );
+}
+
+/// `PullRequest.statusCheckRollup` is the head commit's, as `commits(last: 1)` reads it.
+#[tokio::test]
+async fn the_pull_request_s_rollup_is_its_head_commit_s() {
+    let data = run(
+        r#"{repository(owner:"e2e",name:"oracle"){pullRequest(number:1){
+            statusCheckRollup{id state}
+            commits(last:1){nodes{commit{statusCheckRollup{id state}}}}}}}"#,
+    )
+    .await;
+    let pr = &data["repository"]["pullRequest"];
+    assert_eq!(pr["statusCheckRollup"]["state"], "PENDING");
+    assert_eq!(
+        pr["statusCheckRollup"],
+        pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
+    );
 }

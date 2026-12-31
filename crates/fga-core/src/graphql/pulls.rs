@@ -675,6 +675,37 @@ impl PullRequest {
             .collect();
         Ok(Some(page(nodes, first, last, after, before)?.into()))
     }
+    /// `writersOnly` keeps Forgejo's `official` reviews: those by someone who could write, or was
+    /// whitelisted, when they submitted them.
+    async fn latest_opinionated_reviews(
+        &self,
+        ctx: &Context<'_>,
+        after: Option<String>,
+        before: Option<String>,
+        first: Option<i32>,
+        last: Option<i32>,
+        #[graphql(default_with = "Some(false)")] writers_only: Option<bool>,
+    ) -> async_graphql::Result<Option<PullRequestReviewConnection>> {
+        let mut reviews = ctx
+            .data_unchecked::<Session>()
+            .reviews(&self.owner, &self.repo, self.source.number)
+            .await
+            .map_err(error)?;
+        if writers_only == Some(true) {
+            reviews.retain(|review| review.official);
+        }
+        let nodes = map::latest_opinionated_reviews(&reviews)
+            .into_iter()
+            .map(|source| PullRequestReview {
+                source: source.clone(),
+                owner: self.owner.clone(),
+                repo: self.repo.clone(),
+                number: self.source.number,
+                head_sha: self.source.head.sha.clone(),
+            })
+            .collect();
+        Ok(Some(page(nodes, first, last, after, before)?.into()))
+    }
     async fn review_threads(
         &self,
         ctx: &Context<'_>,
@@ -769,6 +800,24 @@ impl PullRequest {
             })
             .collect();
         Ok(page(nodes, first, last, after, before)?.into())
+    }
+    /// The head commit's checks, as `commits(last: 1)` reads them.
+    async fn status_check_rollup(
+        &self,
+        ctx: &Context<'_>,
+    ) -> async_graphql::Result<Option<StatusCheckRollup>> {
+        let commits = ctx
+            .data_unchecked::<Session>()
+            .commits(&self.owner, &self.repo, self.source.number)
+            .await
+            .map_err(error)?;
+        // Forgejo lists the newest first.
+        let Some(head) = commits.first() else {
+            return Ok(None);
+        };
+        Commit::head(&self.owner, &self.repo, &head.sha)
+            .status_check_rollup(ctx)
+            .await
     }
     /// The files the pull request changes, with line counts, in Forgejo's order.
     async fn files(
@@ -1004,8 +1053,24 @@ impl Commit {
     }
 }
 #[derive(async_graphql::SimpleObject)]
+#[graphql(complex)]
 pub struct GitActor {
     pub name: Option<String>,
     pub email: Option<String>,
     pub user: Option<User>,
+}
+#[async_graphql::ComplexObject]
+impl GitActor {
+    /// The avatar of the account Forgejo matched to the email, else Forgejo's default avatar.
+    async fn avatar_url(&self, ctx: &Context<'_>, _size: Option<i32>) -> Uri {
+        if let Some(User(user)) = &self.user {
+            return Uri(user.avatar_url.clone());
+        }
+        let mut url = ctx.data_unchecked::<Url>().clone();
+        url.path_segments_mut()
+            .expect("validated HTTP URL")
+            .pop_if_empty()
+            .extend(["assets", "img", "avatar_default.png"]);
+        Uri(url.to_string())
+    }
 }

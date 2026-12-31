@@ -490,6 +490,9 @@ returns GitHub's empty or null value, never an error.
 | `PullRequestReview.lastEditedAt` | null: Forgejo's review `updated_at` also moves on a dismissal or a change to its code comments |
 | `PullRequestReviewComment.lastEditedAt` | null: Forgejo moves a code comment's `updated_at` when its text is edited and also when a push marks its line changed, and its API doesn't say which. No head commit tells them apart, since a pending review's comment can be marked before the review is submitted on the new head, and a force-push can bring the head back |
 | `PullRequestReviewComment.isMinimized` | false: Forgejo can't hide a comment |
+| `PullRequest.latestOpinionatedReviews` | each reviewer's latest approval, rejection or dismissed review, which a later comment doesn't replace. `writersOnly: true` keeps Forgejo's `official` reviews |
+| `PullRequest.statusCheckRollup` | the head commit's, as `commits(last: 1)` reads it |
+| `GitActor.avatarUrl` | the avatar of the account Forgejo matched to the email, else Forgejo's default avatar |
 | `viewerDidAuthor` | the viewer wrote the pull request |
 | `viewerCanUpdateBranch` | false: the gateway doesn't serve `updatePullRequestBranch` |
 | `Repository.autoMergeAllowed` | true: Forgejo has no switch for it, and anyone who may merge can schedule a merge |
