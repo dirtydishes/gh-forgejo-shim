@@ -27,7 +27,9 @@ null where GitHub allows that, so the rest of the pull request still loads
 
 Review threads, reactions, commit stats, issue detail, and updating or deleting a branch still use
 fields the gateway doesn't serve; T3 Code shows those parts empty or fails those reads.
-[#379](https://github.com/dirtydishes/gh-forgejo-shim/issues/379) tracks them. In client-only mode
+[#379](https://github.com/dirtydishes/gh-forgejo-shim/issues/379) tracks them. With T3 Code's
+`removeAgentCreditsOnMerge` setting on (it is off by default), a merge commit or squash from T3 Code
+fails, as it first reads the message GitHub would write (`viewerMergeBodyText`). In client-only mode
 nothing answers T3 Code's requests.
 
 ## Agents that can run `gh`
