@@ -871,7 +871,7 @@ fn a_repeated_name_that_cannot_merge_is_refused() {
 
 /// The documents T3 Code sends a Forgejo host to list, show, watch and act on pull requests. Each
 /// must be answered, or a part of its pull request panel fails.
-const T3_FORGEJO_READS: [&str; 13] = [
+const T3_FORGEJO_READS: [&str; 17] = [
     "query-PullRequestActionStateEnterprise.graphql",
     "query-PullRequestActivity.graphql",
     "query-PullRequestCheckContexts.graphql",
@@ -879,9 +879,13 @@ const T3_FORGEJO_READS: [&str; 13] = [
     "query-PullRequestCoreEnterprise.graphql",
     "query-PullRequestList.graphql",
     "query-PullRequestSearch.graphql",
+    "query-PullRequestStats-batch-25.graphql",
     "query-PullRequestStats.graphql",
+    "query-PullRequestSummary-batch-25.graphql",
     "query-PullRequestSummary.graphql",
+    "query-PullRequestWatchFingerprint-batch-25.graphql",
     "query-PullRequestWatchFingerprint.graphql",
+    "query-PullRequestsByHead-batch-50.graphql",
     "query-PullRequestsByHead.graphql",
     "query-ReviewDismissals.graphql",
     "query-ViewerPermissions.graphql",
@@ -895,6 +899,37 @@ const T3_NULLS: [&str; 3] = [
     // Forgejo has no deployment reviews, so no job waits for one.
     "Unknown field \"pendingDeploymentRequest\" on type \"CheckRun\"; it reads as null.",
     "Unknown type \"DeploymentRequest\"; its fragment is left out.",
+];
+
+/// What T3 Code's other documents name that reads as null or is left out: branch rules, issue
+/// statuses and templates, and a commit's file. A new name in any document fails the daily check,
+/// as that document may be one T3 Code has started to send a Forgejo host.
+const T3_OTHER_NULLS: [&str; 10] = [
+    "Unknown field \"file\" on type \"Commit\"; it reads as null.",
+    "Unknown field \"issueTemplates\" on type \"Repository\"; it reads as null.",
+    "Unknown field \"planningStatuses\" on type \"Repository\"; it reads as null.",
+    "Unknown field \"ref\" on type \"Repository\"; it reads as null.",
+    "Unknown field \"refUpdateRule\" on type \"Ref\"; it reads as null.",
+    "Unknown field \"rules\" on type \"Ref\"; it reads as null.",
+    "Unknown field \"status\" on type \"Issue\"; it reads as null.",
+    "Unknown field \"target\" on type \"Ref\"; it reads as null.",
+    "Unknown field \"viewerCanSetStatus\" on type \"Issue\"; it reads as null.",
+    "Unknown type \"Tree\"; its fragment is left out.",
+];
+
+/// The documents T3 Code has added since 0.1.13 that the gateway refuses, beside `T3_UNSERVED`.
+const T3_UNSERVED_SINCE: [&str; 11] = [
+    "mutation-DequeuePullRequest.graphql",
+    "mutation-EnqueuePullRequest.graphql",
+    "mutation-UpdatePullRequestBranchLegacy.graphql",
+    "query-ConversationThreadComments.graphql",
+    "query-PullRequestMergeMessageLegacy.graphql",
+    "query-PullRequestMergeability.graphql",
+    "query-ReactorNames.graphql",
+    "query-ReviewThreadsLegacy.graphql",
+    "query-ReviewerCandidatesLegacy.graphql",
+    "query-SubjectPermissions.graphql",
+    "query-WaitingWorkflowRuns.graphql",
 ];
 
 /// What a client that opts in to nulls gets for `query`: the warnings, or the errors that refuse
@@ -917,21 +952,34 @@ async fn tolerated(query: &str) -> Result<Vec<String>, Vec<String>> {
         .collect())
 }
 
-/// What stops T3 Code's documents in `dir` from being answered, or reads as null unchecked.
+/// What stops T3 Code's documents in `dir` from being answered, or reads as null unchecked. It
+/// reads every document there, so one T3 Code adds is checked before anyone lists it here.
 async fn t3_problems(dir: &Path) -> Vec<String> {
-    let mut problems = Vec::new();
-    for name in T3_FORGEJO_READS {
-        let Ok(query) = std::fs::read_to_string(dir.join(name)) else {
-            problems.push(format!("{name}: T3 Code no longer defines it"));
-            continue;
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("documents")
+        .map(|entry| name(&entry.expect("entry").path()))
+        .collect();
+    names.sort();
+    let mut problems: Vec<String> = T3_FORGEJO_READS
+        .iter()
+        .filter(|read| !names.iter().any(|name| name == *read))
+        .map(|read| format!("{read}: T3 Code no longer defines it"))
+        .collect();
+    for name in names {
+        let name = name.as_str();
+        let read = T3_FORGEJO_READS.contains(&name);
+        let known = |warning: &str| {
+            T3_NULLS.contains(&warning) || (!read && T3_OTHER_NULLS.contains(&warning))
         };
+        let query = std::fs::read_to_string(dir.join(name)).expect("document");
         match tolerated(&query).await {
             Ok(warnings) => problems.extend(
                 warnings
                     .into_iter()
-                    .filter(|warning| !T3_NULLS.contains(&warning.as_str()))
+                    .filter(|warning| !known(warning))
                     .map(|warning| format!("{name}: {warning}")),
             ),
+            Err(_) if T3_UNSERVED.contains(&name) || T3_UNSERVED_SINCE.contains(&name) => {}
             Err(errors) => problems.push(format!("{name}: refused: {}", errors.join("; "))),
         }
     }
@@ -1022,6 +1070,31 @@ async fn nulls_are_only_for_clients_that_ask() {
         errors[0].message.contains("DeploymentRequest"),
         "{errors:?}"
     );
+}
+
+/// The daily check names a document no list knows, whether it is refused or reads as null.
+#[tokio::test]
+async fn a_new_t3_code_document_is_checked() {
+    let dir = std::env::temp_dir().join(format!("fga-t3-new-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("directory");
+    for (name, field) in [("Refused", "resourcePath"), ("Null", "newer")] {
+        std::fs::write(
+            dir.join(format!("query-{name}.graphql")),
+            format!("{{repository(owner:\"o\",name:\"r\"){{pullRequest(number:1){{{field}}}}}}}"),
+        )
+        .expect("document");
+    }
+    let problems = t3_problems(&dir).await;
+    std::fs::remove_dir_all(&dir).expect("removed");
+    for start in [
+        "query-Refused.graphql: refused: Unknown field \"resourcePath\"",
+        "query-Null.graphql: Unknown field \"newer\"",
+    ] {
+        assert!(
+            problems.iter().any(|problem| problem.starts_with(start)),
+            "{problems:?}"
+        );
+    }
 }
 
 /// `github-abstract.txt` names only types the gateway lacks, so it was written for this schema.
