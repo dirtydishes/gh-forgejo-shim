@@ -637,14 +637,19 @@ async fn listed(
                 if let Some(change) = change.take() {
                     change(pulls);
                 }
-                let rel = if list.len() > page * 50 {
-                    "next"
-                } else {
-                    "first"
-                };
+                // Forgejo sends no link with a list of one page.
+                let mut headers = axum::http::HeaderMap::new();
+                if list.len() > 50 {
+                    let rel = if list.len() > page * 50 {
+                        "next"
+                    } else {
+                        "prev"
+                    };
+                    let link = format!("<http://forge.test>; rel=\"{rel}\"");
+                    headers.insert("link", link.parse().unwrap());
+                }
                 let list: Vec<Value> = list.into_iter().skip((page - 1) * 50).take(50).collect();
-                let link = format!("<http://forge.test>; rel=\"{rel}\"");
-                ([("link", link)], Json(json!(list)))
+                (headers, Json(json!(list)))
             }),
         );
     let (session, task) = session(upstream).await;
@@ -674,9 +679,13 @@ async fn a_page_of_open_pull_requests_reads_no_closed_ones() {
     let (numbers, asked) = listed(pulls(2), |_| {}, "states:[OPEN]").await;
     assert_eq!(numbers, [230, 229]);
     assert_eq!(asked, ["open 1"]);
+    let (numbers, asked) = listed(pulls(49), |_| {}, "states:[OPEN]").await;
+    assert_eq!(numbers.len(), 49);
+    assert_eq!(asked, ["open 1"]);
+    // A full page without a link may be whole, or have lost its last to one just opened.
     let (numbers, asked) = listed(pulls(50), |_| {}, "states:[OPEN]").await;
     assert_eq!(numbers.len(), 50);
-    assert_eq!(asked, ["open 1"]);
+    assert_eq!(asked[..2], ["open 1", "all 1"]);
 }
 
 /// Over several pages of open ones, one that closes between two reads would hide another, so
@@ -697,10 +706,19 @@ async fn more_open_pull_requests_than_a_page_are_all_listed() {
     }
 }
 
-/// One opened between two pages' reads moves the last of a page onto the next (#229).
+/// One opened between two pages' reads moves the last of a page onto the next (#229). The later
+/// read of it counts, as it may have closed meanwhile.
 #[tokio::test]
-async fn a_pull_request_on_two_pages_is_listed_once() {
-    let pulls = (1..=90).rev().map(|n| (n, true)).collect();
-    let (numbers, _) = listed(pulls, |pulls| pulls.insert(0, (91, true)), "").await;
+async fn a_pull_request_on_two_pages_is_listed_once_as_last_read() {
+    let pulls = || (1..=90).rev().map(|n| (n, true)).collect();
+    let (numbers, _) = listed(pulls(), |pulls| pulls.insert(0, (91, true)), "").await;
     assert_eq!(numbers, (1..=90).rev().collect::<Vec<i64>>());
+
+    // #41 ends page 1, closes, and starts page 2.
+    let close = |pulls: &mut Vec<(i32, bool)>| {
+        pulls[49].1 = false;
+        pulls.insert(0, (91, true));
+    };
+    let (numbers, _) = listed(pulls(), close, "states:[CLOSED]").await;
+    assert_eq!(numbers, [41]);
 }

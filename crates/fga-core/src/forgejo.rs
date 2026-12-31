@@ -444,7 +444,8 @@ impl Forgejo {
 
 /// The pull requests of a list that match `state` and `head`, newest first, each once.
 fn selected(pulls: Vec<Option<PullRequest>>, state: &str, head: Option<&str>) -> Vec<PullRequest> {
-    let mut pulls: Vec<PullRequest> = pulls.into_iter().flatten().collect();
+    // The last read of a repeated one goes first, so it is the one kept.
+    let mut pulls: Vec<PullRequest> = pulls.into_iter().flatten().rev().collect();
     pulls.retain(|pr| {
         let state_matches =
             state == "all" || (if pr.merged { "closed" } else { &pr.state }) == state;
@@ -1070,11 +1071,14 @@ impl Session {
         Ok(selected(pulls, state, head))
     }
 
-    /// The open pull requests, newest first, when one page holds them all, and `None` when it
-    /// doesn't. Forgejo takes over a second for a page of 50, and nearly every pull request in a
-    /// long-lived repository is closed, so this spares reading them. Over several pages, one that
-    /// closes between two reads would move the later ones and hide one; a list of every state only
-    /// ever repeats one.
+    /// The open pull requests, newest first, when one page holds them all, and `None` when it may
+    /// not: Forgejo counts them before it reads the page, so a full page that names no next one can
+    /// have lost its last to one opened in between.
+    ///
+    /// Forgejo takes over a second for a page of 50, and nearly every pull request in a long-lived
+    /// repository is closed, so this spares reading them. Over several pages, one that closes
+    /// between two reads would move the later ones and hide one; in a list of every state, closing
+    /// one moves none.
     pub(crate) async fn few_open_pull_requests(
         &self,
         owner: &str,
