@@ -442,6 +442,21 @@ impl Forgejo {
     }
 }
 
+/// The pull requests of a list that match `state` and `head`, newest first, each once.
+fn selected(pulls: Vec<Option<PullRequest>>, state: &str, head: Option<&str>) -> Vec<PullRequest> {
+    let mut pulls: Vec<PullRequest> = pulls.into_iter().flatten().collect();
+    pulls.retain(|pr| {
+        let state_matches =
+            state == "all" || (if pr.merged { "closed" } else { &pr.state }) == state;
+        state_matches && head.is_none_or(|filter| pr.head_matches(filter))
+    });
+    // Numbers follow creation order; timestamps carry the server's offset and don't sort as text.
+    pulls.sort_by_key(|pr| std::cmp::Reverse(pr.number));
+    // One opened between two pages' reads moves the last of a page onto the next.
+    pulls.dedup_by_key(|pr| pr.number);
+    pulls
+}
+
 impl Session {
     /// A body as `bodyHTML`, rendered while this request's render budget lasts and escaped after,
     /// keeping images only from `forge`, the forge's public web URL.
@@ -1052,15 +1067,29 @@ impl Session {
         // (`services/convert/pull.go:31-50`), so list entries can be null.
         let pulls: Vec<Option<PullRequest>> =
             self.pages(&["repos", owner, name, "pulls"], &query).await?;
-        let mut pulls: Vec<PullRequest> = pulls.into_iter().flatten().collect();
-        pulls.retain(|pr| {
-            let state_matches =
-                state == "all" || (if pr.merged { "closed" } else { &pr.state }) == state;
-            state_matches && head.is_none_or(|filter| pr.head_matches(filter))
-        });
-        // Numbers follow creation order; timestamps carry the server's offset and don't sort as text.
-        pulls.sort_by_key(|pr| std::cmp::Reverse(pr.number));
-        Ok(pulls)
+        Ok(selected(pulls, state, head))
+    }
+
+    /// The open pull requests, newest first, when one page holds them all, and `None` when it
+    /// doesn't. Forgejo takes over a second for a page of 50, and nearly every pull request in a
+    /// long-lived repository is closed, so this spares reading them. Over several pages, one that
+    /// closes between two reads would move the later ones and hide one; a list of every state only
+    /// ever repeats one.
+    pub(crate) async fn few_open_pull_requests(
+        &self,
+        owner: &str,
+        name: &str,
+        head: Option<&str>,
+    ) -> Result<Option<Vec<PullRequest>>, Error> {
+        let query = [
+            ("state", "open".to_owned()),
+            ("limit", PAGE_SIZE.to_string()),
+            ("page", "1".to_owned()),
+        ];
+        let segments = ["repos", owner, name, "pulls"];
+        let (pulls, next): (Vec<Option<PullRequest>>, _) = self.page(&segments, &query).await?;
+        let whole = !next.unwrap_or(pulls.len() >= PAGE_SIZE);
+        Ok(whole.then(|| selected(pulls, "open", head)))
     }
 }
 
