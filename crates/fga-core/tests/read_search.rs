@@ -3,6 +3,10 @@ use axum::{Json, Router, extract::Query, response::IntoResponse, routing::get};
 use fga_core::{forgejo::Forgejo, graphql};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering::SeqCst},
+};
 
 fn user() -> Value {
     json!({"id":1,"login":"viewer","full_name":"Viewer","avatar_url":"https://forge.test/avatar"})
@@ -590,4 +594,101 @@ async fn a_pr_only_search_needs_no_issue_scope() {
             {"number":7,"url":"https://forge.test/o/r/pull/7","state":"MERGED","headRefName":"topic"}],
             "pageInfo":{"hasNextPage":false,"endCursor":"ZmdhOmN1cnNvcjox"}})
     );
+}
+
+/// A forge with pull requests 1 to 230, newest first, of which only 230 is open. Each page takes
+/// 30 ms. `asked` keeps each page's `state` and number, and `most` the most pages read at once.
+/// Pull request 181 is on two pages, as when one is opened between their reads.
+fn large(asked: Arc<Mutex<Vec<(String, usize)>>>, most: Arc<AtomicUsize>) -> Router {
+    let reading = Arc::new(AtomicUsize::new(0));
+    Router::new()
+        .route("/api/v1/user", get(|| async { Json(user()) }))
+        .route(
+            "/api/v1/repos/viewer/r",
+            get(|| async { Json(json!({"id":1,"name":"r","full_name":"viewer/r","owner":user(),"private":false,
+                "html_url":"https://forge.test/viewer/r","default_branch":"main","fork":false,"archived":false,
+                "permissions":{"admin":false,"push":true,"pull":true}})) }),
+        )
+        .route(
+            "/api/v1/repos/viewer/r/pulls",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                let page: usize = q["page"].parse().unwrap();
+                asked.lock().unwrap().push((q["state"].clone(), page));
+                most.fetch_max(reading.fetch_add(1, SeqCst) + 1, SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                reading.fetch_sub(1, SeqCst);
+                let mut numbers: Vec<i32> = (1..=230).rev().collect();
+                numbers.insert(50, 181);
+                let listed: Vec<Value> = numbers
+                    .into_iter()
+                    .map(|number| {
+                        let mut pr = pull(number, false);
+                        pr["state"] = json!(if number == 230 { "open" } else { "closed" });
+                        pr
+                    })
+                    .filter(|pr| q["state"] == "all" || pr["state"] == q["state"].as_str())
+                    .collect();
+                let more = listed.len() > page * 50;
+                let listed: Vec<Value> = listed.into_iter().skip((page - 1) * 50).take(50).collect();
+                let rel = if more { "next" } else { "first" };
+                ([("link", format!("<http://forge.test>; rel=\"{rel}\""))], Json(json!(listed)))
+            }),
+        )
+}
+
+async fn listed(arguments: &str) -> (Value, Vec<(String, usize)>, usize) {
+    let (asked, most) = (Arc::default(), Arc::default());
+    let (session, task) = session(large(Arc::clone(&asked), Arc::clone(&most))).await;
+    let query = format!(
+        "{{repository(owner:\"viewer\",name:\"r\"){{pullRequests({arguments}){{totalCount nodes{{number}}}}}}}}"
+    );
+    let response = graphql::schema()
+        .execute(Request::new(query).data(session))
+        .await;
+    task.abort();
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let data = response.data.into_json().unwrap();
+    let mut asked = asked.lock().unwrap().clone();
+    asked.sort();
+    (
+        data["repository"]["pullRequests"].clone(),
+        asked,
+        most.load(SeqCst),
+    )
+}
+
+/// `gh pr list` asks for open pull requests, which Forgejo can list alone.
+#[tokio::test]
+async fn a_list_in_one_state_reads_only_that_state() {
+    let (open, asked, _) = listed("first:30 states:[OPEN]").await;
+    assert_eq!(open, json!({"totalCount":1,"nodes":[{"number":230}]}));
+    assert_eq!(asked, [("open".to_owned(), 1)]);
+
+    // Forgejo's closed ones include the merged.
+    let (_, asked, _) = listed("first:1 states:[CLOSED,MERGED]").await;
+    assert!(
+        asked.iter().all(|(state, _)| state == "closed"),
+        "{asked:?}"
+    );
+    let (_, asked, _) = listed("first:1 states:[OPEN,MERGED]").await;
+    assert!(asked.iter().all(|(state, _)| state == "all"), "{asked:?}");
+}
+
+/// Forgejo takes over a second for a page of 50, so a list of every pull request, as `gh pr view`
+/// needs to find a branch's, reads a few pages at once.
+#[tokio::test]
+async fn a_long_list_reads_a_few_pages_at_once_and_repeats_none() {
+    let (all, asked, most) = listed("first:100").await;
+    assert_eq!(all["totalCount"], 230);
+    let numbers: Vec<i64> = all["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["number"].as_i64().unwrap())
+        .collect();
+    assert_eq!(numbers, (131..=230).rev().collect::<Vec<i64>>());
+    assert_eq!(most, 4);
+    // Pages past the last are asked for at most until the last answers.
+    let last = asked.iter().map(|(_, page)| *page).max();
+    assert!(asked.len() >= 5 && last <= Some(8), "{asked:?}");
 }

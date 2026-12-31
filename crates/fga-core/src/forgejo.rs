@@ -1,3 +1,4 @@
+use futures_util::StreamExt;
 use reqwest::{Client, Method, StatusCode, header::AUTHORIZATION};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -159,6 +160,10 @@ impl Default for ItemReads {
 pub(crate) const PAGE_SIZE: usize = 50;
 /// A list longer than this many pages is treated as an upstream fault, not read forever.
 pub(crate) const MAX_PAGES: usize = 200;
+/// How many pages of a pull request list one read asks Forgejo for at once. Forgejo loads both
+/// repositories, the labels and the reviewers of each pull request, so a page of 50 can take over a
+/// second, and a long list read page by page outlasts the request's deadline.
+const PULL_PAGES_AT_ONCE: usize = 4;
 /// Diffs, comments and timelines are read unpaged, so every body is capped, and so is the total one
 /// incoming request reads; the messages in [`Error::TooLarge`] name both.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -656,11 +661,28 @@ impl Session {
         segments: &[&str],
         query: &[(&str, String)],
     ) -> Result<Vec<T>, Error> {
-        let mut items = Vec::new();
-        for page in 1..=MAX_PAGES {
+        self.pages_at_once(segments, query, 1).await
+    }
+
+    /// [`Self::pages`], reading up to `at_once` pages together once the first says there are more.
+    /// Pages asked for past the last one are dropped unread.
+    async fn pages_at_once<T: DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        query: &[(&str, String)],
+        at_once: usize,
+    ) -> Result<Vec<T>, Error> {
+        let read = |page: usize| {
             let mut paged = query.to_vec();
             paged.extend([("limit", PAGE_SIZE.to_string()), ("page", page.to_string())]);
-            let (batch, next): (Vec<T>, _) = self.page(segments, &paged).await?;
+            async move { self.page::<Vec<T>>(segments, &paged).await }
+        };
+        let mut items = Vec::new();
+        let first = futures_util::stream::once(read(1));
+        let rest = futures_util::stream::iter(2..=MAX_PAGES).map(read);
+        let mut pages = std::pin::pin!(first.chain(rest.buffered(at_once)));
+        while let Some(page) = pages.next().await {
+            let (batch, next) = page?;
             let count = batch.len();
             items.extend(batch);
             // Forgejo's links are authoritative; endpoints that send none end on a short page.
@@ -1050,8 +1072,9 @@ impl Session {
         }
         // Forgejo's converter returns nil for a PR whose issue or repos fail to load
         // (`services/convert/pull.go:31-50`), so list entries can be null.
-        let pulls: Vec<Option<PullRequest>> =
-            self.pages(&["repos", owner, name, "pulls"], &query).await?;
+        let pulls: Vec<Option<PullRequest>> = self
+            .pages_at_once(&["repos", owner, name, "pulls"], &query, PULL_PAGES_AT_ONCE)
+            .await?;
         let mut pulls: Vec<PullRequest> = pulls.into_iter().flatten().collect();
         pulls.retain(|pr| {
             let state_matches =
@@ -1060,6 +1083,8 @@ impl Session {
         });
         // Numbers follow creation order; timestamps carry the server's offset and don't sort as text.
         pulls.sort_by_key(|pr| std::cmp::Reverse(pr.number));
+        // One opened between two pages' reads moves the last of a page onto the next.
+        pulls.dedup_by_key(|pr| pr.number);
         Ok(pulls)
     }
 }
