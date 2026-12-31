@@ -1,0 +1,37 @@
+name: t3code
+
+# An early warning: the gateway against the documents of T3 Code's newest build. T3 Code ships
+# several builds a day. GitHub emails the workflow's owner when a scheduled run fails.
+on:
+  schedule:
+    - cron: "37 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  newest:
+    name: newest T3 Code
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      - name: Cache cargo build output
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check that the gateway answers its documents
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/upstream/t3code.sh
