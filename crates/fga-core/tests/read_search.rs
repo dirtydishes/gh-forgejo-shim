@@ -596,99 +596,190 @@ async fn a_pr_only_search_needs_no_issue_scope() {
     );
 }
 
-/// A forge with pull requests 1 to 230, newest first, of which only 230 is open. Each page takes
-/// 30 ms. `asked` keeps each page's `state` and number, and `most` the most pages read at once.
-/// Pull request 181 is on two pages, as when one is opened between their reads.
-fn large(asked: Arc<Mutex<Vec<(String, usize)>>>, most: Arc<AtomicUsize>) -> Router {
-    let reading = Arc::new(AtomicUsize::new(0));
-    Router::new()
-        .route("/api/v1/user", get(|| async { Json(user()) }))
-        .route(
-            "/api/v1/repos/viewer/r",
-            get(|| async { Json(json!({"id":1,"name":"r","full_name":"viewer/r","owner":user(),"private":false,
-                "html_url":"https://forge.test/viewer/r","default_branch":"main","fork":false,"archived":false,
-                "permissions":{"admin":false,"push":true,"pull":true}})) }),
-        )
-        .route(
-            "/api/v1/repos/viewer/r/pulls",
-            get(move |Query(q): Query<HashMap<String, String>>| async move {
-                let page: usize = q["page"].parse().unwrap();
-                asked.lock().unwrap().push((q["state"].clone(), page));
-                most.fetch_max(reading.fetch_add(1, SeqCst) + 1, SeqCst);
-                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                reading.fetch_sub(1, SeqCst);
-                let mut numbers: Vec<i32> = (1..=230).rev().collect();
-                numbers.insert(50, 181);
-                let listed: Vec<Value> = numbers
-                    .into_iter()
-                    .map(|number| {
-                        let mut pr = pull(number, false);
-                        pr["state"] = json!(if number == 230 { "open" } else { "closed" });
-                        pr
-                    })
-                    .filter(|pr| q["state"] == "all" || pr["state"] == q["state"].as_str())
-                    .collect();
-                let more = listed.len() > page * 50;
-                let listed: Vec<Value> = listed.into_iter().skip((page - 1) * 50).take(50).collect();
-                let rel = if more { "next" } else { "first" };
-                ([("link", format!("<http://forge.test>; rel=\"{rel}\""))], Json(json!(listed)))
-            }),
-        )
+/// A forge whose pull requests, newest first, can change between two pages' reads.
+#[derive(Default)]
+struct Moving {
+    /// Each pull request's number, and whether it is open.
+    pulls: Mutex<Vec<(i32, bool)>>,
+    /// The pull requests to open and close, once `after` is read; page 2 then waits for that.
+    change: Mutex<Option<Change>>,
+    changed: tokio::sync::Notify,
+    /// Each page's `state` and number, in the order asked for.
+    asked: Mutex<Vec<(String, usize)>>,
+    reading: AtomicUsize,
+    /// The most pages read at once.
+    most: AtomicUsize,
 }
 
-async fn listed(arguments: &str) -> (Value, Vec<(String, usize)>, usize) {
-    let (asked, most) = (Arc::default(), Arc::default());
-    let (session, task) = session(large(Arc::clone(&asked), Arc::clone(&most))).await;
-    let query = format!(
-        "{{repository(owner:\"viewer\",name:\"r\"){{pullRequests({arguments}){{totalCount nodes{{number}}}}}}}}"
-    );
-    let response = graphql::schema()
-        .execute(Request::new(query).data(session))
-        .await;
-    task.abort();
-    assert!(response.errors.is_empty(), "{:?}", response.errors);
-    let data = response.data.into_json().unwrap();
-    let mut asked = asked.lock().unwrap().clone();
-    asked.sort();
-    (
-        data["repository"]["pullRequests"].clone(),
-        asked,
-        most.load(SeqCst),
-    )
+struct Change {
+    after: usize,
+    open: Option<i32>,
+    close: Option<i32>,
+}
+
+impl Moving {
+    fn new(pulls: impl Iterator<Item = (i32, bool)>, change: Option<Change>) -> Arc<Self> {
+        Arc::new(Self {
+            pulls: Mutex::new(pulls.collect()),
+            change: Mutex::new(change),
+            ..Self::default()
+        })
+    }
+
+    async fn page(&self, state: &str, page: usize) -> impl IntoResponse + use<> {
+        self.asked.lock().unwrap().push((state.to_owned(), page));
+        self.most
+            .fetch_max(self.reading.fetch_add(1, SeqCst) + 1, SeqCst);
+        let pause = std::time::Duration::from_millis(30);
+        let later = matches!(&*self.change.lock().unwrap(), Some(c) if c.after > page && page > 1);
+        if later {
+            // Forgejo may answer a later page first. One read at a time never does.
+            let _ = tokio::time::timeout(pause * 5, self.changed.notified()).await;
+        } else {
+            tokio::time::sleep(pause).await;
+        }
+        let listed: Vec<Value> = self
+            .pulls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, open)| state == "all" || (state == "open") == *open)
+            .map(|(number, open)| {
+                let mut pr = pull(*number, false);
+                pr["state"] = json!(if *open { "open" } else { "closed" });
+                pr
+            })
+            .collect();
+        let change = &mut *self.change.lock().unwrap();
+        if change.as_ref().is_some_and(|change| change.after == page) {
+            let change = change.take().unwrap();
+            let mut pulls = self.pulls.lock().unwrap();
+            for pull in pulls.iter_mut() {
+                pull.1 &= Some(pull.0) != change.close;
+            }
+            if let Some(number) = change.open {
+                pulls.insert(0, (number, true));
+            }
+            self.changed.notify_waiters();
+        }
+        self.reading.fetch_sub(1, SeqCst);
+        let rel = if listed.len() > page * 50 {
+            "next"
+        } else {
+            "first"
+        };
+        let headers = [
+            ("link", format!("<http://forge.test>; rel=\"{rel}\"")),
+            ("x-total-count", listed.len().to_string()),
+        ];
+        let body: Vec<Value> = listed.into_iter().skip((page - 1) * 50).take(50).collect();
+        (headers, Json(json!(body)))
+    }
+
+    /// The numbers `pullRequests(arguments)` lists, and its `totalCount`.
+    async fn list(self: &Arc<Self>, arguments: &str) -> (Vec<i64>, i64) {
+        let forge = Arc::clone(self);
+        let upstream = Router::new()
+            .route("/api/v1/user", get(|| async { Json(user()) }))
+            .route(
+                "/api/v1/repos/viewer/r",
+                get(|| async {
+                    Json(json!({"id":1,"name":"r","full_name":"viewer/r","owner":user(),"private":false,
+                        "html_url":"https://forge.test/viewer/r","default_branch":"main","fork":false,
+                        "archived":false,"permissions":{"admin":false,"push":true,"pull":true}}))
+                }),
+            )
+            .route(
+                "/api/v1/repos/viewer/r/pulls",
+                get(move |Query(q): Query<HashMap<String, String>>| async move {
+                    forge.page(&q["state"], q["page"].parse().unwrap()).await
+                }),
+            );
+        let (session, task) = session(upstream).await;
+        let query = format!(
+            "{{repository(owner:\"viewer\",name:\"r\"){{pullRequests({arguments}){{totalCount nodes{{number}}}}}}}}"
+        );
+        let response = graphql::schema()
+            .execute(Request::new(query).data(session))
+            .await;
+        task.abort();
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        let list = &response.data.into_json().unwrap()["repository"]["pullRequests"];
+        let nodes = list["nodes"].as_array().unwrap();
+        (
+            nodes
+                .iter()
+                .map(|n| n["number"].as_i64().unwrap())
+                .collect(),
+            list["totalCount"].as_i64().unwrap(),
+        )
+    }
+
+    fn asked(&self) -> Vec<(String, usize)> {
+        let mut asked = self.asked.lock().unwrap().clone();
+        asked.sort();
+        asked
+    }
+}
+
+fn pages(state: &str, pages: std::ops::RangeInclusive<usize>) -> Vec<(String, usize)> {
+    pages.map(|page| (state.to_owned(), page)).collect()
 }
 
 /// `gh pr list` asks for open pull requests, which Forgejo can list alone.
 #[tokio::test]
-async fn a_list_in_one_state_reads_only_that_state() {
-    let (open, asked, _) = listed("first:30 states:[OPEN]").await;
-    assert_eq!(open, json!({"totalCount":1,"nodes":[{"number":230}]}));
-    assert_eq!(asked, [("open".to_owned(), 1)]);
+async fn a_list_of_open_pull_requests_reads_only_those() {
+    let forge = Moving::new((1..=230).rev().map(|n| (n, n == 230)), None);
+    assert_eq!(forge.list("first:30 states:[OPEN]").await, (vec![230], 1));
+    assert_eq!(forge.asked(), pages("open", 1..=1));
 
-    // Forgejo's closed ones include the merged.
-    let (_, asked, _) = listed("first:1 states:[CLOSED,MERGED]").await;
-    assert!(
-        asked.iter().all(|(state, _)| state == "closed"),
-        "{asked:?}"
-    );
-    let (_, asked, _) = listed("first:1 states:[OPEN,MERGED]").await;
-    assert!(asked.iter().all(|(state, _)| state == "all"), "{asked:?}");
+    let forge = Moving::new((1..=60).rev().map(|n| (n, n == 60)), None);
+    assert_eq!(forge.list("first:1 states:[OPEN,CLOSED]").await.1, 60);
+    assert_eq!(forge.asked(), pages("all", 1..=2));
 }
 
-/// Forgejo takes over a second for a page of 50, so a list of every pull request, as `gh pr view`
-/// needs to find a branch's, reads a few pages at once.
+/// Forgejo can take over a second for a page of 50, so a list of every pull request, which
+/// `gh pr view` needs to find a branch's, reads a few pages at once, and none past the last.
 #[tokio::test]
-async fn a_long_list_reads_a_few_pages_at_once_and_repeats_none() {
-    let (all, asked, most) = listed("first:100").await;
-    assert_eq!(all["totalCount"], 230);
-    let numbers: Vec<i64> = all["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|node| node["number"].as_i64().unwrap())
-        .collect();
-    assert_eq!(numbers, (131..=230).rev().collect::<Vec<i64>>());
-    assert_eq!(most, 4);
-    // Pages past the last are asked for at most until the last answers.
-    let last = asked.iter().map(|(_, page)| *page).max();
-    assert!(asked.len() >= 5 && last <= Some(8), "{asked:?}");
+async fn a_long_list_reads_a_few_pages_at_once() {
+    let forge = Moving::new((1..=430).rev().map(|n| (n, true)), None);
+    let (numbers, total) = forge.list("first:100").await;
+    assert_eq!(numbers, (331..=430).rev().collect::<Vec<i64>>());
+    assert_eq!(total, 430);
+    assert_eq!(forge.asked(), pages("all", 1..=9));
+    assert_eq!(forge.most.load(SeqCst), 4);
+}
+
+/// A pull request opened or closed between two pages' reads moves the others, so one that was open
+/// all along could be on neither page. Then the list is read again, a page at a time.
+#[tokio::test]
+async fn a_list_that_changes_while_it_is_read_misses_none() {
+    let open = |without: i64, newest: i64| -> Vec<i64> {
+        (1..=newest).rev().filter(|n| *n != without).collect()
+    };
+    for (states, change, expected) in [
+        // Page 3 is read, #151 opens, and page 2 is read.
+        ("", (3, Some(151), None), (open(0, 151), 151)),
+        ("states:[OPEN]", (3, Some(151), None), (open(0, 151), 151)),
+        // Page 1 is read, and #140 closes: every later one moves up a place.
+        ("states:[OPEN]", (1, None, Some(140)), (open(140, 150), 149)),
+        // One opens and one closes, so Forgejo's count stays the same.
+        (
+            "states:[OPEN]",
+            (3, Some(151), Some(80)),
+            (open(80, 151), 150),
+        ),
+    ] {
+        let (after, opened, close) = change;
+        let change = Change {
+            after,
+            open: opened,
+            close,
+        };
+        let forge = Moving::new((1..=150).rev().map(|n| (n, true)), Some(change));
+        let (first, total) = forge.list(&format!("first:100 {states}")).await;
+        let (expected, count) = expected;
+        assert_eq!(total, count, "{states} {after} {opened:?} {close:?}");
+        assert_eq!(first, expected[..100], "{states}");
+    }
 }

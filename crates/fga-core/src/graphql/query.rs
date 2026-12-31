@@ -411,20 +411,17 @@ impl Repository {
             return Err("only CREATED_AT DESC ordering is supported".into());
         }
         let owner = &self.source.owner.login;
-        // Forgejo counts a merged pull request as closed.
-        let open =
-            |state: &crate::map::PullRequestState| *state == crate::map::PullRequestState::Open;
-        let state = match states.as_deref() {
-            Some(states) if !states.is_empty() && states.iter().all(open) => "open",
-            Some(states) if !states.is_empty() && !states.iter().any(open) => "closed",
-            _ => "all",
-        };
+        // Nearly every pull request is closed, so only a list of the open ones is worth its own read.
+        let open = crate::map::PullRequestState::Open;
+        let only_open = states
+            .as_ref()
+            .is_some_and(|states| !states.is_empty() && states.iter().all(|state| *state == open));
         let pulls = ctx
             .data_unchecked::<Session>()
             .pull_requests(
                 owner,
                 &self.source.name,
-                state,
+                if only_open { "open" } else { "all" },
                 head_ref_name.as_deref(),
                 None,
             )
