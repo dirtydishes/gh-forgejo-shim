@@ -143,6 +143,17 @@ pub fn latest_reviews(reviews: &[Review]) -> Vec<&Review> {
     )
 }
 
+/// Each reviewer's latest approval, rejection or dismissed review, which a later comment doesn't
+/// replace.
+pub fn latest_opinionated_reviews(reviews: &[Review]) -> Vec<&Review> {
+    latest(reviews.iter().filter(|r| {
+        !matches!(
+            review_state(r),
+            PullRequestReviewState::Pending | PullRequestReviewState::Commented
+        )
+    }))
+}
+
 /// Forgejo's review gate (`models/issues/pull.go:901-952`). Only `official` reviews count: each
 /// reviewer's latest approval or rejection, if they could write or were whitelisted when they
 /// submitted it (`models/issues/review.go:259-288,410-467`).

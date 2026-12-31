@@ -1,0 +1,1 @@
+query ViewerPermissions($owner:String!$name:String!$number:Int!){rateLimit{cost} repository(owner:$owner name:$name){...ViewerPermissionsFields}}fragment ViewerPermissionsFields on Repository{autoMergeAllowed viewerPermission pullRequest(number:$number){headRefOid viewerCanUpdate viewerDidAuthor headRepository{viewerPermission}}}
