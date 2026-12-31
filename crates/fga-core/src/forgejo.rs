@@ -1092,7 +1092,12 @@ impl Session {
         ];
         let segments = ["repos", owner, name, "pulls"];
         let (pulls, next): (Vec<Option<PullRequest>>, _) = self.page(&segments, &query).await?;
-        let whole = !next.unwrap_or(pulls.len() >= PAGE_SIZE);
+        let whole = match next {
+            Some(next) => !next,
+            None if pulls.is_empty() => true,
+            // Without the forge's own page size, a short page can't be told from a full one.
+            None => self.page_size().await.is_ok_and(|size| pulls.len() < size),
+        };
         Ok(whole.then(|| selected(pulls, "open", head)))
     }
 }

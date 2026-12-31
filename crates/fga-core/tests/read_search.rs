@@ -601,11 +601,56 @@ async fn listed(
     change: fn(&mut Vec<(i32, bool)>),
     states: &str,
 ) -> (Vec<i64>, Vec<String>) {
+    listed_from(Pages::default(), pulls, change, states).await
+}
+
+/// How a forge serves its pages.
+#[derive(Clone, Copy)]
+struct Pages {
+    /// Forgejo's `MAX_RESPONSE_ITEMS`.
+    cap: usize,
+    /// Whether the change comes between the count for page 1 and the read of its rows, which are
+    /// two queries.
+    between: bool,
+    /// Whether `/settings/api` answers.
+    settings: bool,
+}
+impl Default for Pages {
+    fn default() -> Self {
+        Self {
+            cap: 50,
+            between: false,
+            settings: true,
+        }
+    }
+}
+
+async fn listed_from(
+    forge: Pages,
+    pulls: Vec<(i32, bool)>,
+    change: fn(&mut Vec<(i32, bool)>),
+    states: &str,
+) -> (Vec<i64>, Vec<String>) {
+    let Pages {
+        cap,
+        between,
+        settings,
+    } = forge;
     let asked = Arc::new(Mutex::new(Vec::new()));
     let pages = Arc::clone(&asked);
     let pulls = Arc::new(Mutex::new((pulls, Some(change))));
     let upstream = Router::new()
         .route("/api/v1/user", get(|| async { Json(user()) }))
+        .route(
+            "/api/v1/settings/api",
+            get(move || async move {
+                if settings {
+                    Json(json!({"max_response_items":cap})).into_response()
+                } else {
+                    axum::http::StatusCode::BAD_GATEWAY.into_response()
+                }
+            }),
+        )
         .route(
             "/api/v1/repos/viewer/r",
             get(|| async {
@@ -625,9 +670,16 @@ async fn listed(
                     .push(format!("{} {}", q["state"], q["page"]));
                 let page: usize = q["page"].parse().unwrap();
                 let (pulls, change) = &mut *pulls.lock().unwrap();
+                let matches = |open: bool| open || q["state"] == "all";
+                let count = pulls.iter().filter(|pull| matches(pull.1)).count();
+                if between && let Some(change) = change.take() {
+                    change(pulls);
+                }
                 let list: Vec<Value> = pulls
                     .iter()
-                    .filter(|(_, open)| *open || q["state"] == "all")
+                    .filter(|(_, open)| matches(*open))
+                    .skip((page - 1) * cap)
+                    .take(cap)
                     .map(|(number, open)| {
                         let mut pr = pull(*number, false);
                         pr["state"] = json!(if *open { "open" } else { "closed" });
@@ -639,16 +691,11 @@ async fn listed(
                 }
                 // Forgejo sends no link with a list of one page.
                 let mut headers = axum::http::HeaderMap::new();
-                if list.len() > 50 {
-                    let rel = if list.len() > page * 50 {
-                        "next"
-                    } else {
-                        "prev"
-                    };
+                if count > cap {
+                    let rel = if count > page * cap { "next" } else { "prev" };
                     let link = format!("<http://forge.test>; rel=\"{rel}\"");
                     headers.insert("link", link.parse().unwrap());
                 }
-                let list: Vec<Value> = list.into_iter().skip((page - 1) * 50).take(50).collect();
                 (headers, Json(json!(list)))
             }),
         );
@@ -685,6 +732,34 @@ async fn a_page_of_open_pull_requests_reads_no_closed_ones() {
     // A full page without a link may be whole, or have lost its last to one just opened.
     let (numbers, asked) = listed(pulls(50), |_| {}, "states:[OPEN]").await;
     assert_eq!(numbers.len(), 50);
+    assert_eq!(asked[..2], ["open 1", "all 1"]);
+}
+
+/// Forgejo counts, then reads the rows, so a full page that names no next one may have lost its last
+/// to one opened in between. A forge can set its pages smaller than 50.
+#[tokio::test]
+async fn a_full_page_of_open_pull_requests_is_not_trusted() {
+    // 20 open ones, newer than 200 closed.
+    let pulls = || (1..=220).rev().map(|n| (n, n > 200)).collect();
+    let open = |pulls: &mut Vec<(i32, bool)>| pulls.insert(0, (221, true));
+    let forge = Pages {
+        cap: 20,
+        between: true,
+        settings: true,
+    };
+    let (numbers, asked) = listed_from(forge, pulls(), open, "states:[OPEN]").await;
+    assert_eq!(numbers, (201..=221).rev().collect::<Vec<i64>>());
+    assert_eq!(asked[..2], ["open 1", "all 1"]);
+
+    // 20 on a page of 50 are whole, unless the forge can't say how long its pages are.
+    let (numbers, asked) = listed(pulls(), |_| {}, "states:[OPEN]").await;
+    assert_eq!((numbers.len(), asked.len()), (20, 1));
+    let forge = Pages {
+        settings: false,
+        ..Pages::default()
+    };
+    let (numbers, asked) = listed_from(forge, pulls(), |_| {}, "states:[OPEN]").await;
+    assert_eq!(numbers.len(), 20);
     assert_eq!(asked[..2], ["open 1", "all 1"]);
 }
 
