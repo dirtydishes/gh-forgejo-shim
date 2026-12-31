@@ -18,6 +18,7 @@ mod search;
 mod threads;
 mod timeline;
 mod types;
+mod unserved;
 use checks::*;
 use connections::*;
 pub use failures::FAILED_FIELD;
@@ -31,6 +32,7 @@ pub use query::{Query, Repository, SearchResultItem};
 use threads::*;
 use timeline::*;
 pub use types::*;
+pub use unserved::{NullUnserved, WARNINGS};
 
 pub type GithubSchema = Schema<Query, Mutation, EmptySubscription>;
 
@@ -71,6 +73,7 @@ fn builder() -> async_graphql::SchemaBuilder<Query, Mutation, EmptySubscription>
         .limit_depth(MAX_DEPTH)
         .extension(cost::DocumentCost)
         .extension(merge::MergeMutationFields)
+        .extension(unserved::UnservedFields)
 }
 
 #[cfg(test)]

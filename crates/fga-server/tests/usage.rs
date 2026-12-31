@@ -117,6 +117,19 @@ async fn requests_are_counted_by_github_s_names_only() {
             200
         );
     }
+    // A field T3 Code reads as null is one the gateway lacks all the same.
+    let query = "{ repository(owner: \"acme\", name: \"secret-repo\") { homepageUrl } }";
+    let reply = client
+        .post(format!("{gateway}/api/graphql"))
+        .header("host", "forge.test")
+        .header("authorization", "token disposable")
+        .header("user-agent", "t3code")
+        .json(&json!({ "query": query }))
+        .send()
+        .await
+        .unwrap();
+    let reply: serde_json::Value = reply.json().await.unwrap();
+    assert_eq!(reply["data"], json!({"repository":{"homepageUrl":null}}));
     // Failed on the gateway's side: Forgejo's 500, and an answer it can't read.
     for number in [1, 4] {
         let path = format!("/api/v3/repos/acme/secret-repo/pulls/{number}");
@@ -206,6 +219,7 @@ async fn requests_are_counted_by_github_s_names_only() {
     assert_eq!(
         counts.unsupported,
         BTreeMap::from([
+            ("graphql:Repository.homepageUrl".to_string(), 1),
             ("graphql:Repository.other".to_string(), 1),
             ("graphql:Repository.projectsV2".to_string(), 1),
             ("rest:other".to_string(), 1),

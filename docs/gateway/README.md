@@ -95,7 +95,24 @@ source commit and checksum. Its contract test checks type kinds, fields, nullabi
 defaults, enums, interfaces, and unions. [The schema
 example](../../crates/fga-core/examples/schema.rs) emits the implemented SDL, and
 [pin-schema.py](../../scripts/oracle/pin-schema.py) trims the independent GitHub reference to it.
-The full schema download remains ignored under `.local/`.
+The full schema download remains ignored under `.local/`. It also writes
+[github-required.txt](../../crates/fga-core/src/graphql/github-required.txt), the fields GitHub never
+answers with null that the gateway doesn't serve.
+
+**Unserved fields.** A document that names a field outside the subset is refused, as on GitHub. T3
+Code, known by its `User-Agent` (`t3code`), gets null instead where GitHub's schema lets the field be
+null, or doesn't have it yet, with an entry in the response's `extensions.warnings`:
+
+```json
+{"type": "UNSERVED", "message": "Unknown field \"bio\" on type \"User\"; it reads as null."}
+```
+
+It ships several builds a day and shows no pull request at all when one field is refused. The gateway
+still refuses a field GitHub always answers, an unknown argument or enum value, and any unserved
+field in a mutation. `gh` gets the refusal every time, so an agent that asks for a field by name
+hears that the gateway lacks it. A daily workflow, [t3code.yml](../../.github/workflows/t3code.yml),
+holds the gateway to the newest T3 Code build's documents and names each field that is refused or
+newly null; `scripts/upstream/t3code.sh` runs it by hand.
 
 The pull-list route filters `head=owner:branch` after reading Forgejo's pages, then applies GitHub
 `page` and `per_page` pagination and emits `Link` headers. It compares owner names without case and

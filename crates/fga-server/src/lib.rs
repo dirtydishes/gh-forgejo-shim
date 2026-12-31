@@ -13,10 +13,10 @@ use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Request as HttpRequest, State},
     http::{
-        StatusCode,
+        HeaderMap, StatusCode,
         header::{
             AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST,
-            REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+            REFERRER_POLICY, USER_AGENT, X_CONTENT_TYPE_OPTIONS,
         },
         uri::Authority,
     },
@@ -490,10 +490,18 @@ const MAX_GRAPHQL_REQUEST_BYTES: usize = 512 * 1024;
 /// The most errors one response lists; one more says how many were left out.
 const MAX_GRAPHQL_ERRORS: usize = 100;
 
+/// The `User-Agent` of a client that reads a field the gateway doesn't serve as null, where GitHub
+/// lets the field be null ([`graphql::NullUnserved`]), instead of having its whole document
+/// refused. T3 Code sends this on every GitHub request, fails a whole pull request on one refused
+/// document, and handles each such null. `gh` isn't one: an agent that asks it for a field by name
+/// needs to hear that the gateway lacks it, not that the pull request has none.
+const NULL_TOLERANT_CLIENT: &str = "t3code";
+
 async fn graphql_request(
     State(state): State<AppState>,
     Extension(session): Extension<Session>,
     Extension(host): Extension<Arc<Host>>,
+    headers: HeaderMap,
     Json(request): Json<Request>,
 ) -> Json<GithubResponse> {
     let mut request = request
@@ -503,7 +511,24 @@ async fn graphql_request(
     if let Some(media) = host.media.clone() {
         request = request.data(media);
     }
+    if headers
+        .get(USER_AGENT)
+        .and_then(|agent| agent.to_str().ok())
+        .is_some_and(|agent| agent.split(['/', ' ']).next() == Some(NULL_TOLERANT_CLIENT))
+    {
+        request = request.data(graphql::NullUnserved);
+    }
     let response = state.schema.execute(request).await;
+    // A field that read as null is still one the gateway lacks, so the usage counts name it.
+    if let Some(async_graphql::Value::List(warnings)) = response.extensions.get(graphql::WARNINGS) {
+        for warning in warnings {
+            if let async_graphql::Value::Object(warning) = warning
+                && let Some(async_graphql::Value::String(message)) = warning.get("message")
+            {
+                usage::graphql_unsupported(message);
+            }
+        }
+    }
     // Only the errors are rewritten: `data`, which the output budget bounds, is written out as it
     // is rather than copied into a second tree first.
     let total = response.errors.len();

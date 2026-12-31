@@ -48,7 +48,7 @@ impl Extension for ValidateOnly {
 /// What a schema built by `builder` makes of `query`.
 async fn validate(
     builder: async_graphql::SchemaBuilder<Query, Mutation, EmptySubscription>,
-    query: &str,
+    query: impl Into<async_graphql::Request>,
 ) -> Validation {
     let seen = ValidateOnly::default();
     let response = builder
@@ -76,6 +76,8 @@ const T3_0_1_16: &str = "fixtures/clients/t3code-0.1.16-documents";
 /// request with `PullRequestCoreEnterprise`, and starts `pull_request_read` with
 /// `PullRequestConversation`.
 const T3_0_1_17: &str = "fixtures/clients/t3code-0.1.17-documents";
+/// The documents T3 Code 0.1.19 reads a Forgejo pull request with ([`T3_FORGEJO_READS`]).
+const T3_0_1_19: &str = "fixtures/clients/t3code-0.1.19-documents";
 
 /// The documents T3 Code sends to show a pull request, run `pull_request_read`, and poll a
 /// watched one, each at the largest batch it aliases. T3 Code fails the whole read when a
@@ -138,6 +140,7 @@ fn documents() -> Vec<(String, String)> {
         T3_DOCUMENTS,
         T3_0_1_16,
         T3_0_1_17,
+        T3_0_1_19,
     ] {
         let mut paths: Vec<PathBuf> = std::fs::read_dir(root().join(dir))
             .expect("fixture directory")
@@ -249,6 +252,11 @@ async fn every_captured_document_is_within_the_limits() {
     let (t3_0_1_17, others): (Vec<String>, Vec<String>) = others
         .into_iter()
         .partition(|source| source.starts_with(T3_0_1_17));
+    // A client that opts in to nulls gets an answer: `t3_codes_forgejo_reads_are_answered`.
+    let others: Vec<String> = others
+        .into_iter()
+        .filter(|source| !source.starts_with(T3_0_1_19))
+        .collect();
     assert_eq!(
         others,
         [
@@ -859,4 +867,186 @@ fn a_repeated_name_that_cannot_merge_is_refused() {
         let message = merged(query).expect_err("refused").message;
         assert!(message.starts_with(wording), "{message}");
     }
+}
+
+/// The documents T3 Code sends a Forgejo host to list, show, watch and act on pull requests. Each
+/// must be answered, or a part of its pull request panel fails.
+const T3_FORGEJO_READS: [&str; 13] = [
+    "query-PullRequestActionStateEnterprise.graphql",
+    "query-PullRequestActivity.graphql",
+    "query-PullRequestCheckContexts.graphql",
+    "query-PullRequestConversation.graphql",
+    "query-PullRequestCoreEnterprise.graphql",
+    "query-PullRequestList.graphql",
+    "query-PullRequestSearch.graphql",
+    "query-PullRequestStats.graphql",
+    "query-PullRequestSummary.graphql",
+    "query-PullRequestWatchFingerprint.graphql",
+    "query-PullRequestsByHead.graphql",
+    "query-ReviewDismissals.graphql",
+    "query-ViewerPermissions.graphql",
+];
+
+/// What those documents name that reads as null or matches nothing, each checked to be right for
+/// Forgejo or harmless in T3 Code. A new name fails the test until someone checks it too.
+const T3_NULLS: [&str; 3] = [
+    // T3 Code asks for it only on github.com (`workflowRuns: false`).
+    "Unknown field \"checkSuites\" on type \"Commit\"; it reads as null.",
+    // Forgejo has no deployment reviews, so no job waits for one.
+    "Unknown field \"pendingDeploymentRequest\" on type \"CheckRun\"; it reads as null.",
+    "Unknown type \"DeploymentRequest\"; it matches nothing.",
+];
+
+/// What a client that opts in to nulls gets for `query`: the warnings, or the errors that refuse
+/// it.
+async fn tolerated(query: &str) -> Result<Vec<String>, Vec<String>> {
+    let seen = ValidateOnly::default();
+    let schema = builder().extension(seen).finish();
+    let request = async_graphql::Request::new(query).data(NullUnserved);
+    let response = schema.execute(request).await;
+    if !response.errors.is_empty() {
+        return Err(response.errors.into_iter().map(|e| e.message).collect());
+    }
+    let warnings = response.extensions.get(WARNINGS).cloned();
+    let warnings = warnings.map_or(serde_json::json!([]), |w| w.into_json().expect("JSON"));
+    Ok(warnings
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|warning| warning["message"].as_str().expect("message").to_owned())
+        .collect())
+}
+
+/// What stops T3 Code's documents in `dir` from being answered, or reads as null unchecked.
+async fn t3_problems(dir: &Path) -> Vec<String> {
+    let mut problems = Vec::new();
+    for name in T3_FORGEJO_READS {
+        let Ok(query) = std::fs::read_to_string(dir.join(name)) else {
+            problems.push(format!("{name}: T3 Code no longer defines it"));
+            continue;
+        };
+        match tolerated(&query).await {
+            Ok(warnings) => problems.extend(
+                warnings
+                    .into_iter()
+                    .filter(|warning| !T3_NULLS.contains(&warning.as_str()))
+                    .map(|warning| format!("{name}: {warning}")),
+            ),
+            Err(errors) => problems.push(format!("{name}: refused: {}", errors.join("; "))),
+        }
+    }
+    problems
+}
+
+#[tokio::test]
+async fn t3_codes_forgejo_reads_are_answered() {
+    let problems = t3_problems(&root().join(T3_0_1_19)).await;
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// The same, for the documents of the T3 Code build in `T3_DOCUMENTS`, which
+/// `scripts/upstream/t3code.sh` reads out of the newest nightly each day.
+#[tokio::test]
+#[ignore = "needs T3_DOCUMENTS, a directory scripts/capture/t3code-documents.mjs wrote"]
+async fn the_newest_t3_code_is_answered() {
+    let dir = std::env::var("T3_DOCUMENTS").expect("T3_DOCUMENTS");
+    let problems = t3_problems(Path::new(&dir)).await;
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Null stands in only for what GitHub may answer with null. The rest is refused as before.
+#[tokio::test]
+async fn opting_in_to_nulls_still_refuses_what_null_cannot_answer() {
+    let pull = |fields: &str| {
+        format!("{{repository(owner:\"o\",name:\"r\"){{pullRequest(number:1){{{fields}}}}}}}")
+    };
+    for (query, refusal) in [
+        // GitHub always answers it.
+        (
+            pull("resourcePath"),
+            "Unknown field \"resourcePath\" on type \"PullRequest\"",
+        ),
+        // Leaving out an argument or an enum value would answer another question.
+        (pull("title(style:LONG)"), "Unknown argument \"style\""),
+        (
+            pull("timelineItems(first:1 itemTypes:[NEWER_EVENT]){totalCount}"),
+            "NEWER_EVENT",
+        ),
+        // The document's own mistakes stay its own.
+        (
+            format!("query($unused:Int){}", pull("newer")),
+            "Variable \"$unused\" is not used",
+        ),
+        (
+            format!("{} fragment F on User{{login}}", pull("newer")),
+            "Fragment \"F\" is never used",
+        ),
+        // Nothing is written for a document only partly understood.
+        (
+            "mutation{closePullRequest(input:{pullRequestId:\"x\"}){newer pullRequest{id}}}".into(),
+            "Unknown field \"newer\" on type \"ClosePullRequestPayload\"",
+        ),
+    ] {
+        let errors = tolerated(&query).await.expect_err(&query);
+        assert!(
+            errors.iter().any(|error| error.contains(refusal)),
+            "{query}: {errors:?}"
+        );
+    }
+}
+
+/// A document that opts out, as `gh`'s do, is refused for any unserved field.
+#[tokio::test]
+async fn nulls_are_only_for_clients_that_ask() {
+    let query = std::fs::read_to_string(
+        root()
+            .join(T3_0_1_19)
+            .join("query-PullRequestCoreEnterprise.graphql"),
+    )
+    .expect("fixture");
+    let errors = validate(builder(), &query).await.expect_err("refused");
+    assert!(
+        errors[0].message.contains("DeploymentRequest"),
+        "{errors:?}"
+    );
+}
+
+/// `github-required.txt` names only fields the gateway lacks on types it serves, so it was written
+/// for this schema.
+#[test]
+fn the_required_fields_match_the_schema() {
+    let schema = schema().sdl();
+    let document = async_graphql::parser::parse_schema(&schema).expect("SDL");
+    let mut served: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for definition in document.definitions {
+        use async_graphql::parser::types::{TypeKind, TypeSystemDefinition};
+        if let TypeSystemDefinition::Type(ty) = definition {
+            let fields = match ty.node.kind {
+                TypeKind::Object(object) => object.fields,
+                TypeKind::Interface(interface) => interface.fields,
+                _ => continue,
+            };
+            served.insert(
+                ty.node.name.to_string(),
+                fields
+                    .into_iter()
+                    .map(|field| field.node.name.node.to_string())
+                    .collect(),
+            );
+        }
+    }
+    let lines = include_str!("github-required.txt").lines();
+    let mut count = 0;
+    for line in lines.filter(|line| !line.starts_with('#')) {
+        let (ty, field) = line.split_once('.').expect(line);
+        let fields = served
+            .get(ty)
+            .unwrap_or_else(|| panic!("{ty} isn't served"));
+        assert!(
+            !fields.iter().any(|served| served == field),
+            "{line} is served"
+        );
+        count += 1;
+    }
+    assert!(count > 500, "{count}");
 }

@@ -52,10 +52,16 @@ async fn graphql(addr: SocketAddr, query: &str) -> (u16, Value) {
 
 /// [`graphql`], with the body as the gateway wrote it.
 async fn graphql_text(addr: SocketAddr, query: &str) -> (u16, String) {
+    graphql_as(addr, "test", query).await
+}
+
+/// [`graphql_text`], from the client that names itself `agent`.
+async fn graphql_as(addr: SocketAddr, agent: &str, query: &str) -> (u16, String) {
     let body = json!({ "query": query }).to_string();
     let request = format!(
         "POST /api/graphql HTTP/1.1\r\nHost: forge.test\r\nAuthorization: token disposable\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+         User-Agent: {agent}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
         body.len()
     );
     let response = tokio::task::spawn_blocking(move || {
@@ -209,4 +215,31 @@ async fn an_oversized_document_is_refused() {
     .unwrap();
 
     assert!(status.starts_with("HTTP/1.1 413"), "{status:.200}");
+}
+
+/// T3 Code reads an unserved field GitHub lets be null as null, with a warning. `gh`, and any
+/// client that doesn't say it can, hears that the gateway lacks the field.
+#[tokio::test]
+async fn only_t3_code_reads_an_unserved_field_as_null() {
+    let addr = gateway().await;
+    let query = "{viewer{login bio}}";
+    for agent in ["t3code", "t3code/0.1.19"] {
+        let (_, body) = graphql_as(addr, agent, query).await;
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body,
+            json!({"data":{"viewer":{"login":"e2e","bio":null}},"extensions":{"warnings":[
+                {"type":"UNSERVED","message":"Unknown field \"bio\" on type \"User\"; it reads as null."}]}}),
+            "{agent}"
+        );
+    }
+    for agent in ["GitHub CLI 2.106.1", "t3codex", "curl/8.14.1", ""] {
+        let (_, body) = graphql_as(addr, agent, query).await;
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["data"], Value::Null, "{agent}");
+        assert_eq!(
+            body["errors"][0]["message"], "Unknown field \"bio\" on type \"User\".",
+            "{agent}"
+        );
+    }
 }
