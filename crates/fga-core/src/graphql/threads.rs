@@ -2,7 +2,11 @@
 //! groups one review's code comments on the same path and signed line into a conversation
 //! (`models/issues/comment_code.go:34-49`), which is what a thread becomes here.
 use super::*;
-use crate::{forgejo, forgejo::Session, ids::node_id};
+use crate::{
+    forgejo,
+    forgejo::Session,
+    ids::{self, node_id},
+};
 use async_graphql::{Context, Enum, ID, Object};
 use std::sync::Arc;
 
@@ -182,8 +186,7 @@ pub(super) async fn review_comments(
 pub struct PullRequestReviewThread {
     /// Never empty: a thread starts with its first comment.
     comments: Vec<PullRequestReviewComment>,
-    /// The pull request's author, who may resolve any of its conversations.
-    pr_author: Arc<str>,
+    pull: PullRequest,
 }
 impl PullRequestReviewThread {
     /// Forgejo lets the PR's author or a repository writer resolve a conversation
@@ -192,7 +195,7 @@ impl PullRequestReviewThread {
     async fn viewer_can_mark(&self, ctx: &Context<'_>) -> async_graphql::Result<bool> {
         let review = &self.first().review;
         let viewer = &ctx.data_unchecked::<Session>().viewer.login;
-        let author = self.pr_author.eq_ignore_ascii_case(viewer);
+        let author = self.pull.source.user.login.eq_ignore_ascii_case(viewer);
         viewer_may_change(ctx, &review.owner, &review.repo, author).await
     }
     fn first(&self) -> &PullRequestReviewComment {
@@ -207,14 +210,13 @@ impl PullRequestReviewThread {
 }
 #[Object]
 impl PullRequestReviewThread {
-    async fn id(&self) -> ID {
-        let review = &self.first().review;
-        let repo = format!("{}/{}", review.owner, review.repo);
-        ID(node_id(
-            "PullRequestReviewThread",
-            &repo,
-            self.first().source.id,
-        ))
+    pub(super) async fn id(&self) -> ID {
+        let repo = format!("{}/{}", self.pull.owner, self.pull.repo);
+        let number = self.pull.source.number;
+        ID(ids::thread_id(&repo, number, self.first().source.id))
+    }
+    async fn pull_request(&self) -> PullRequest {
+        self.pull.clone()
     }
     async fn comments(
         &self,
@@ -284,15 +286,14 @@ impl PullRequestReviewThread {
 /// Every review's code comments, grouped into conversations, oldest conversation first.
 pub(super) async fn review_threads(
     ctx: &Context<'_>,
-    owner: &str,
-    repo: &str,
-    number: i32,
-    pr_author: &str,
-    head_sha: &str,
+    pull: &PullRequest,
 ) -> async_graphql::Result<Vec<PullRequestReviewThread>> {
     let session = ctx.data_unchecked::<Session>();
-    let reviews = session.reviews(owner, repo, number).await.map_err(error)?;
-    let pr_author: Arc<str> = pr_author.into();
+    let number = pull.source.number;
+    let reviews = session
+        .reviews(&pull.owner, &pull.repo, number)
+        .await
+        .map_err(error)?;
     let mut threads: Vec<PullRequestReviewThread> = Vec::new();
     for source in reviews
         .into_iter()
@@ -300,10 +301,10 @@ pub(super) async fn review_threads(
     {
         let review = PullRequestReview {
             source,
-            owner: owner.into(),
-            repo: repo.into(),
+            owner: pull.owner.clone(),
+            repo: pull.repo.clone(),
             number,
-            head_sha: head_sha.to_string(),
+            head_sha: pull.source.head.sha.clone(),
         };
         for comment in review_comments(ctx, &review).await? {
             let key = |c: &PullRequestReviewComment| {
@@ -318,11 +319,30 @@ pub(super) async fn review_threads(
                 Some(thread) => thread.comments.push(comment),
                 None => threads.push(PullRequestReviewThread {
                     comments: vec![comment],
-                    pr_author: pr_author.clone(),
+                    pull: pull.clone(),
                 }),
             }
         }
     }
     threads.sort_by_key(|t| t.first().source.id);
     Ok(threads)
+}
+
+/// The conversation of pull request `pull` that starts with comment `comment`, or `None` when
+/// either is gone.
+pub(super) async fn review_thread(
+    ctx: &Context<'_>,
+    pull: &ids::NodeId,
+    comment: i64,
+) -> async_graphql::Result<Option<PullRequestReviewThread>> {
+    let (owner, repo) = (&pull.owner, &pull.repository);
+    let session = ctx.data_unchecked::<Session>();
+    let source = match session.pull_request(owner, repo, pull.number).await {
+        Err(forgejo::Error::NotFound) => return Ok(None),
+        source => source.map_err(error)?,
+    };
+    let threads = review_threads(ctx, &PullRequest::new(source, owner, repo)).await?;
+    Ok(threads
+        .into_iter()
+        .find(|thread| thread.first().source.id == comment))
 }

@@ -714,15 +714,7 @@ impl PullRequest {
         after: Option<String>,
         before: Option<String>,
     ) -> async_graphql::Result<PullRequestReviewThreadConnection> {
-        let nodes = review_threads(
-            ctx,
-            &self.owner,
-            &self.repo,
-            self.source.number,
-            &self.source.user.login,
-            &self.source.head.sha,
-        )
-        .await?;
+        let nodes = review_threads(ctx, self).await?;
         Ok(page(nodes, first, last, after, before)?.into())
     }
     async fn comments(

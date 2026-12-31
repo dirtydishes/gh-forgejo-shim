@@ -836,6 +836,7 @@ enum PullRequestReviewState {
 
 type PullRequestReviewThread implements Node {
   id: ID!
+  pullRequest: PullRequest!
   comments( after: String before: String first: Int last: Int skip: Int ): PullRequestReviewCommentConnection!
   path: String!
   diffSide: DiffSide!

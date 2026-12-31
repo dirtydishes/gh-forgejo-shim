@@ -25,6 +25,9 @@ impl Query {
         Ok(Some(Repository { source }))
     }
     async fn node(&self, ctx: &Context<'_>, id: ID) -> async_graphql::Result<Option<Node>> {
+        if let Some((pull, comment)) = ids::decode_thread(&id) {
+            return Ok(review_thread(ctx, &pull, comment).await?.map(Node::from));
+        }
         let Some(id) = ids::decode(&id) else {
             return Ok(None);
         };
@@ -101,6 +104,7 @@ pub struct RateLimit {
 pub enum Node {
     PullRequest(PullRequest),
     Issue(Issue),
+    PullRequestReviewThread(PullRequestReviewThread),
 }
 #[derive(Clone, Union)]
 pub enum SearchResultItem {

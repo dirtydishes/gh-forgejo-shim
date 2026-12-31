@@ -338,7 +338,6 @@ PullRequestReviewComment.viewerCanMinimize
 PullRequestReviewComment.viewerCanReact
 PullRequestReviewComment.viewerCannotUpdateReasons
 PullRequestReviewComment.viewerDidAuthor
-PullRequestReviewThread.pullRequest
 PullRequestReviewThread.repository
 PullRequestReviewThread.viewerCanReply
 PullRequestStack.entries
